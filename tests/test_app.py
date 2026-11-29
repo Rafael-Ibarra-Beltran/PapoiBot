@@ -1,0 +1,628 @@
+import asyncio
+import json
+import time
+from pathlib import Path
+
+import pytest
+from conftest import FakeLLM
+
+from papoibot.app import App
+from papoibot.config import BotConfig, Config, TwitchConfig
+from papoibot.context import ChatMsg
+from papoibot.decide import Kind
+from papoibot.emotes import Emotes
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+class FakeTwitch:
+    bot_id = "bot"
+    bot_login = "papoibot"
+    broadcaster_id = "canal"
+
+    def __init__(self):
+        self.deleted: list[str] = []
+        self.timeouts: list[tuple[str, int, str]] = []
+        self.untimeouts: list[str] = []
+        self.chat: list[str] = []
+        self.held: list[tuple[str, bool]] = []
+        self.users = {"amigo": "u9", "troll": "u1"}
+        self.fail_delete = False
+        self.fail_held = False
+
+    async def user_id(self, login):
+        return self.users.get(login.lower())
+
+    async def resolve_held(self, mid, *, allow):
+        if self.fail_held:
+            raise RuntimeError("ya lo resolvió un mod")
+        self.held.append((mid, allow))
+
+    async def say(self, text):
+        self.chat.append(text)
+
+    async def delete(self, mid):
+        if self.fail_delete:
+            raise RuntimeError("mensaje ya borrado")
+        self.deleted.append(mid)
+
+    async def timeout(self, uid, secs, reason):
+        self.timeouts.append((uid, secs, reason))
+
+    async def untimeout(self, uid):
+        self.untimeouts.append(uid)
+
+
+class FakeAlerts:
+    def __init__(self):
+        self.sent: list[tuple[str, str]] = []
+
+    def send(self, level, text, discord=None):
+        self.sent.append((level, text))
+
+    def levels(self):
+        return [lvl for lvl, _ in self.sent]
+
+
+class Clock:
+    def __init__(self, t=1_000_000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+@pytest.fixture
+def make_app(tmp_path):
+    async def _make(shadow=False, chat=True, emotes=None):
+        cfg = Config(
+            twitch=TwitchConfig(client_id="x", client_secret="y", channel="canal"),
+            bot=BotConfig(shadow=shadow, policy=str(ROOT / "policy.yaml"), db="t.db",
+                          false_positives_file="fp.jsonl", chat=chat),
+        )
+        app = App(cfg, tmp_path, twitch=FakeTwitch(), llm=FakeLLM(), alerts=FakeAlerts(),
+                  emotes=emotes, clock=Clock())
+        await app.classifier.setup()
+        return app
+
+    return _make
+
+
+_n = 0
+
+
+def msg(text, user="u1", login="troll", badges=(), ts=None):
+    global _n
+    _n += 1
+    return ChatMsg(id=f"m{_n}", user_id=user, login=login, text=text,
+                   ts=time.monotonic() if ts is None else ts, badges=frozenset(badges))
+
+
+async def send(app, m):
+    """Recibe y procesa un mensaje antes de mandar el siguiente."""
+    await app.on_message(m)
+    if app.queue.empty():
+        await asyncio.wait_for(app.idle(), 5)  # p. ej. una oleada que se procesa sin pasar por la cola
+        return None
+    return await app._handle(app.queue.get_nowait())
+
+
+async def drain(app, workers=1):
+    """Procesa todo lo encolado con varios workers a la vez, como el bot de verdad."""
+    tasks = [asyncio.create_task(app.worker()) for _ in range(workers)]
+    try:
+        await asyncio.wait_for(app.idle(), 5)
+    finally:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def later(app, seconds):
+    app.clock.t += seconds
+
+
+async def test_shadow_mode_never_touches_twitch(make_app):
+    app = await make_app(shadow=True)
+    d = await send(app, msg("eres un idiota"))
+    assert d.kind is Kind.DELETE
+    assert app.twitch.deleted == [] and app.twitch.timeouts == []
+    assert app.alerts.levels() == ["sombra"]
+
+
+async def test_strikes_escalate_to_timeouts(make_app):
+    app = await make_app()
+    m1, m2 = msg("idiota"), msg("eres un idiota de verdad")
+    await send(app, m1)
+    later(app, 31)  # otro incidente: fuera de la ventana de ráfaga
+    await send(app, m2)
+    assert app.twitch.deleted == [m1.id, m2.id]
+    assert len(app.twitch.timeouts) == 1  # strike 1 solo borra, strike 2 da 60 s
+    uid, secs, reason = app.twitch.timeouts[0]
+    assert (uid, secs) == ("u1", 60) and "insulto" in reason
+
+
+async def test_shadow_strikes_do_not_count_in_live_mode(make_app):
+    app = await make_app(shadow=True)
+    await send(app, msg("idiota"))
+    app.shadow = False
+    await send(app, msg("idiota otra vez"))
+    assert app.twitch.timeouts == []  # es su primer strike real
+
+
+async def test_split_insult_deletes_every_fragment(make_app):
+    app = await make_app()
+    a, b = msg("idi"), msg("ota")
+    assert (await send(app, a)).kind is Kind.NONE
+    d = await send(app, b)
+    assert d.kind is Kind.DELETE
+    assert app.twitch.deleted == [a.id, b.id]
+
+
+async def test_deleted_messages_leave_the_context(make_app):
+    app = await make_app()
+    await send(app, msg("idiota"))
+    await send(app, msg("jaja ok"))
+    assert "idiota" not in app.llm.prompts[-1].rsplit("Chat reciente", 1)[-1]
+
+
+async def test_fragments_use_only_trailing_short_run(make_app):
+    app = await make_app()
+    for t in ("me encanta este stream", "id", "io"):
+        await send(app, msg(t))
+    d = await send(app, msg("ta"))
+    assert d.kind is Kind.DELETE and len(d.delete_ids) == 3
+
+
+async def test_mods_and_broadcaster_only_alert(make_app):
+    app = await make_app()
+    d = await send(app, msg("idiota", badges={"moderator"}))
+    assert d.kind is Kind.ALERT and app.twitch.deleted == []
+
+
+async def test_model_down_fails_open_and_recovers(make_app):
+    app = await make_app()
+    app.llm.fail = True
+    assert await send(app, msg("idiota")) is None
+    assert await send(app, msg("idiota")) is None
+    assert app.alerts.levels() == ["error"]  # una sola alerta, no una por mensaje
+    app.llm.fail = False
+    assert (await send(app, msg("idiota"))).kind is Kind.DELETE
+    assert "info" in app.alerts.levels()
+
+
+async def test_backlog_lets_old_messages_through(make_app):
+    app = await make_app()
+    assert await send(app, msg("idiota", ts=time.monotonic() - 10)) is None
+    assert app.twitch.deleted == [] and app.alerts.levels() == ["error"]
+
+
+async def test_markup_in_chat_does_not_break_alerts():
+    import io
+
+    from rich.console import Console
+
+    from papoibot.alerts import Alerts
+
+    out = io.StringIO()
+    alerts = Alerts(console=Console(file=out))
+    alerts.send("borrar", "@troll: '[/] idiota [bold]' → insulto")
+    assert "[borrar]" in out.getvalue() and "[/] idiota [bold]" in out.getvalue()
+
+
+async def test_own_messages_ignored(make_app):
+    app = await make_app()
+    assert await send(app, msg("idiota", user="bot")) is None
+    assert app.llm.prompts == []
+
+
+async def test_undo_lifts_timeout_and_saves_false_positive(make_app, tmp_path):
+    app = await make_app()
+    await send(app, msg("idiota"))
+    later(app, 31)
+    await send(app, msg("idiota 2"))  # strike 2 → timeout
+    await send(app, msg("!papoi undo @troll", user="mod", login="mod1", badges={"moderator"}))
+    assert app.twitch.untimeouts == ["u1"]
+    assert app.store.active_strikes("u1", 24, shadow=False, now=app.clock()) == 1
+    fp = [json.loads(line) for line in (tmp_path / "fp.jsonl").read_text().splitlines()]
+    assert fp[0]["texto"] == "idiota 2" and fp[0]["categoria"] == "ninguna"
+    assert fp[0]["autor"] == "viewer1"  # anonimizado
+
+
+async def test_only_mods_and_broadcaster_run_commands(make_app):
+    app = await make_app()
+    await send(app, msg("idiota"))  # un borrado que un viewer intentará deshacer
+    for badges in ((), {"vip"}, {"subscriber"}):
+        app.trusted.add("u7")
+        await send(app, msg("!papoi shadow on", user="u7", login="viewer", badges=badges))
+        await send(app, msg("!papoi undo @troll", user="u7", login="viewer", badges=badges))
+    await app.flush_chat()
+    assert app.shadow is False
+    assert app.store.active_strikes("u1", 24, shadow=False, now=app.clock()) == 1
+    assert not any(c.startswith("PapoiBot:") for c in app.twitch.chat)  # el bot no contesta
+    assert sum("!papoi" in p for p in app.llm.prompts) == 6  # se revisan como mensajes normales
+    await send(app, msg("!papoi shadow on", user="m", login="mod1", badges={"moderator"}))
+    assert app.shadow is True
+    await send(app, msg("!papoi shadow off", user="b", login="canal", badges={"broadcaster"}))
+    assert app.shadow is False
+
+
+async def test_shadow_command(make_app):
+    app = await make_app()
+    await send(app, msg("!papoi shadow on", badges={"broadcaster"}))
+    assert app.shadow is True
+    assert app.llm.prompts == []  # los comandos no se clasifican
+
+async def test_commands_answer_in_chat(make_app):
+    app = await make_app()
+    await send(app, msg("!papoi status", user="b", login="canal", badges={"broadcaster"}))
+    await app.flush_chat()
+    assert len(app.twitch.chat) == 1 and app.twitch.chat[0].startswith("PapoiBot: sombra=no")
+
+
+async def test_live_delete_posts_notice_but_shadow_does_not(make_app):
+    app = await make_app(shadow=True)
+    await send(app, msg("eres un idiota"))
+    await app.flush_chat()
+    assert app.twitch.chat == []
+    app.shadow = False
+    await send(app, msg("idiota", user="u2", login="otro"))
+    await app.flush_chat()
+    assert app.twitch.chat == ["@otro, borré tu mensaje (insulto). Strike 1."]
+
+
+async def test_notices_are_throttled_per_user(make_app):
+    app = await make_app()
+    await send(app, msg("idiota"))
+    await send(app, msg("eres un idiota de verdad"))
+    await app.flush_chat()
+    assert len(app.twitch.deleted) == 2 and len(app.twitch.chat) == 1  # el 2.º aviso cae en el cooldown
+
+
+async def test_no_notice_nor_strike_when_delete_fails(make_app):
+    app = await make_app()
+    app.twitch.fail_delete = True
+    await send(app, msg("idiota"))
+    await app.flush_chat()
+    assert app.twitch.chat == [] and "error" in app.alerts.levels()
+    assert app.store.active_strikes("u1", 24, shadow=False, now=app.clock()) == 0
+    assert app.store.stats(0) == {"borrar_fallido": 1}
+
+
+async def test_chat_disabled_writes_nothing(make_app):
+    app = await make_app(chat=False)
+    await send(app, msg("idiota"))
+    await send(app, msg("!papoi status", user="b", login="canal", badges={"broadcaster"}))
+    await app.flush_chat()
+    assert app.twitch.chat == []
+
+
+# ---------- cascada de falsos positivos ----------
+
+@pytest.mark.parametrize("workers", [1, 2])
+async def test_deleted_insult_does_not_contaminate_next_messages(make_app, workers):
+    """El caso real (fp-4/fp-5): un insulto y, justo detrás, emotes del mismo autor.
+    Antes el contexto se tomaba al encolar y los emotes salían como insulto."""
+    app = await make_app()
+    app.llm.contagious = True
+    app.llm.delay = 0.02  # que los dos workers se solapen
+    insult, emote1, emote2 = msg("eres un idiota"), msg("sinsonyaPOTTY"), msg("sinsonyaEVIL sinsonyaEVIL")
+    for m in (insult, emote1, emote2):
+        await app.on_message(m)
+    await drain(app, workers)
+    assert app.twitch.deleted == [insult.id]
+    assert app.store.active_strikes("u1", 24, shadow=False, now=app.clock()) == 1
+    assert all("idiota" not in p.split("<<USUARIO>>")[1] for p in app.llm.prompts[1:])
+
+
+async def test_snapshot_is_taken_when_processing(make_app):
+    app = await make_app()
+    a, b, c = msg("hola"), msg("qué tal", user="u2", login="otro"), msg("adiós", user="u3", login="tercero")
+    for m in (a, b, c):
+        await app.on_message(m)
+    await drain(app)
+    first = app.llm.prompts[0].split("<<USUARIO>>")[1]
+    assert "qué tal" not in first and "adiós" not in first  # lo que llegó después no es contexto
+
+
+async def test_low_label_mass_only_alerts(make_app):
+    app = await make_app()
+    import math
+    # El 70 % de la probabilidad cae fuera de las etiquetas: la confianza (renormalizada) no es fiable.
+    app.llm.logprobs_by_label = {"insulto": math.log(0.3), "basura": math.log(0.7)}
+    d = await send(app, msg("algo raro"))
+    assert d.kind is Kind.ALERT and "fuera de formato" in d.reason and app.twitch.deleted == []
+
+
+async def test_context_too_big_retries_with_target_only(make_app):
+    app = await make_app()
+    await send(app, msg("hola", user="u2", login="otro"))
+    app.llm.status, app.llm.status_only_with_context = 400, True
+    d = await send(app, msg("idiota"))
+    assert d.kind is Kind.DELETE and "Chat reciente" not in app.llm.prompts[-1]
+
+
+async def test_rejected_request_does_not_mark_model_down(make_app):
+    app = await make_app()
+    app.llm.status = 400
+    assert await send(app, msg("idiota")) is None
+    assert app.llm_down is False and app.twitch.chat == []
+    assert app.alerts.levels() == ["error"]
+
+
+# ---------- un strike por ráfaga ----------
+
+async def test_burst_counts_one_strike(make_app):
+    app = await make_app()
+    for i in range(3):
+        await send(app, msg(f"idiota {i}"))
+        later(app, 5)
+    assert len(app.twitch.deleted) == 3
+    assert app.store.active_strikes("u1", 24, shadow=False, now=app.clock()) == 1
+    assert app.twitch.timeouts == []
+
+
+async def test_fixed_window_escalates_persistent_spammer(make_app):
+    app = await make_app()
+    for _ in range(3):  # t = 0, 25, 50
+        await send(app, msg("idiota"))
+        later(app, 25)
+    assert app.store.active_strikes("u1", 24, shadow=False, now=app.clock()) == 2
+    assert [s for _, s, _ in app.twitch.timeouts] == [60]
+
+
+async def test_undo_reverts_whole_incident(make_app, tmp_path):
+    app = await make_app()
+    for i in range(3):
+        await send(app, msg(f"idiota {i}"))
+    await send(app, msg("!papoi undo troll", user="m", login="mod1", badges={"moderator"}))
+    assert app.store.active_strikes("u1", 24, shadow=False, now=app.clock()) == 0
+    fp = [json.loads(line) for line in (tmp_path / "fp.jsonl").read_text().splitlines()]
+    assert [x["texto"] for x in fp] == ["idiota 0", "idiota 1", "idiota 2"]
+    assert app.store.stats(0) == {"deshecho": 3}
+
+
+async def test_shadow_strikes_still_escalate_in_shadow(make_app):
+    app = await make_app(shadow=True)
+    await send(app, msg("idiota"))
+    later(app, 31)
+    d = await send(app, msg("idiota"))
+    assert d.strike == 2 and d.timeout_s == 60 and app.twitch.timeouts == []
+
+
+# ---------- tiempos ----------
+
+async def test_status_reports_stage_timings(make_app):
+    app = await make_app()
+    now = time.time()
+    m = ChatMsg(id="x1", user_id="u1", login="troll", text="idiota", ts=time.monotonic(),
+                sent_at=now - 0.05, recv_wall=now)
+    await send(app, m)
+    assert 40 <= app.metrics.p50("twitch") <= 60
+    assert app.metrics.count("total") == 1 and app.metrics.count("borrado") == 1
+    await send(app, msg("!papoi status", user="b", login="canal", badges={"broadcaster"}))
+    await app.flush_chat()
+    assert "borrado total p50/p95=" in app.twitch.chat[-1] and len(app.twitch.chat[-1]) <= 500
+    assert any("tiempos p50/p95 (ms): twitch" in text for _, text in app.alerts.sent)
+
+
+# ---------- registro del chat ----------
+
+async def test_chat_log_records_everything(make_app, tmp_path):
+    app = await make_app()
+    await send(app, msg("hola"))
+    await send(app, msg("idiota"))
+    await send(app, msg("!papoi status", user="b", login="canal", badges={"broadcaster"}))
+    await app.on_message(ChatMsg(id="e1", user_id="u2", login="otro", text="", raw="Kappa", ts=time.monotonic()))
+    app.chatlog.close()
+    lines = [json.loads(x) for f in (tmp_path / "logs" / "chat").glob("*.jsonl") for x in f.read_text().splitlines()]
+    msgs = [x for x in lines if x["t"] == "msg"]
+    verdicts = {x["id"]: x for x in lines if x["t"] == "veredicto"}
+    assert [x["texto"] for x in msgs] == ["hola", "idiota", "!papoi status", "Kappa"]
+    assert len(verdicts) == 2 and {v["accion"] for v in verdicts.values()} == {"nada", "borrar"}
+    assert all("contexto" in v and "tiempos" in v for v in verdicts.values())
+
+
+# ---------- emotes ----------
+
+async def test_known_third_party_emotes_are_stripped(make_app):
+    app = await make_app(emotes=Emotes({"KEKW", "catJAM"}))
+    assert await send(app, msg("KEKW catJAM")) is None  # solo emotes: no se revisa
+    await send(app, msg("KEKW eres un idiota"))
+    assert "KEKW" not in app.llm.prompts[-1].split("<<USUARIO>>")[1]
+
+
+async def test_emote_shaped_messages_are_judged_without_author_context(make_app):
+    app = await make_app()
+    app.llm.contagious = True
+    await send(app, msg("hola qué juegas"))
+    later(app, 2)
+    await send(app, msg("pero eres medio idiota", user="u1"))  # borrado: sale del contexto
+    await send(app, msg("ok"))
+    d = await send(app, msg("sinsonyaPOTTY"))
+    assert d.kind is Kind.NONE
+    user = app.llm.prompts[-1].split("<<USUARIO>>")[1]
+    assert "Mensajes anteriores" not in user
+
+
+# ---------- oleadas ----------
+
+async def test_wave_reuses_verdict_from_third_account(make_app):
+    app = await make_app()
+    for i in range(5):
+        await send(app, msg("idiota el que lo lea", user=f"r{i}", login=f"raider{i}"))
+    assert len(app.llm.prompts) == 2  # a partir de la 3.ª cuenta no se llama al modelo
+    assert len(app.twitch.deleted) == 5
+    assert app.alerts.levels().count("aviso") == 1  # un aviso por oleada
+    await app.flush_chat()
+    assert len(app.twitch.chat) == 2  # avisos en el chat solo de las dos primeras, no de la oleada
+
+
+async def test_wave_matches_normalized_text(make_app):
+    app = await make_app()
+    for i, t in enumerate(["p3nd3j0", "pendejo", "PENDEJO", "pendejooo"]):
+        await send(app, msg(t, user=f"r{i}"))
+    assert len(app.llm.prompts) == 2
+
+
+async def test_innocent_wave_does_not_alert(make_app):
+    app = await make_app()
+    for i in range(6):
+        await send(app, msg("gg", user=f"r{i}"))
+    assert len(app.llm.prompts) == 2 and app.alerts.levels() == []
+
+
+async def test_reload_clears_wave_cache(make_app):
+    app = await make_app()
+    for i in range(3):
+        await send(app, msg("gg", user=f"r{i}"))
+    await send(app, msg("!papoi reload", user="b", login="canal", badges={"broadcaster"}))
+    await send(app, msg("gg", user="r9"))
+    assert len(app.llm.prompts) == 3
+
+
+# ---------- confianza y comandos ----------
+
+async def test_vip_and_trusted_only_alert(make_app):
+    app = await make_app()
+    d = await send(app, msg("idiota", user="v", badges={"vip"}))
+    assert d.kind is Kind.ALERT and "confianza" in d.reason
+    await send(app, msg("!papoi confiar @amigo", user="m", login="mod1", badges={"moderator"}))
+    d = await send(app, msg("idiota", user="u9", login="amigo"))
+    assert d.kind is Kind.ALERT and app.twitch.deleted == []
+
+
+async def test_trusted_list_persists_and_can_be_removed(make_app, tmp_path):
+    app = await make_app()
+    await send(app, msg("!papoi confiar amigo", user="m", login="mod1", badges={"moderator"}))
+    from papoibot.store import Store
+    assert Store(tmp_path / "t.db").trusted_ids() == {"u9"}
+    await send(app, msg("!papoi desconfiar amigo", user="m", login="mod1", badges={"moderator"}))
+    assert app.trusted == set()
+    d = await send(app, msg("idiota", user="u9", login="amigo"))
+    assert d.kind is Kind.DELETE
+
+
+async def test_unknown_user_in_commands(make_app):
+    app = await make_app()
+    await send(app, msg("!papoi confiar nadie", user="m", login="mod1", badges={"moderator"}))
+    await send(app, msg("!papoi desconfiar nadie", user="m", login="mod1", badges={"moderator"}))
+    await send(app, msg("!papoi perdonar nadie", user="m", login="mod1", badges={"moderator"}))
+    await app.flush_chat()
+    assert app.twitch.chat == ["PapoiBot: no encontré a @nadie", "PapoiBot: @nadie no estaba en la lista de confianza",
+                               "PapoiBot: @nadie no tiene strikes vigentes"]
+
+
+async def test_strikes_and_perdonar(make_app):
+    app = await make_app()
+    await send(app, msg("idiota"))
+    later(app, 31)
+    await send(app, msg("idiota"))
+    await send(app, msg("!papoi strikes troll", user="m", login="mod1", badges={"moderator"}))
+    await send(app, msg("!papoi perdonar troll", user="m", login="mod1", badges={"moderator"}))
+    await app.flush_chat()
+    assert "@troll: 2 strikes vigentes en modo real, 0 en sombra" in app.twitch.chat[-2]
+    assert app.twitch.chat[-1] == "PapoiBot: perdoné a @troll: 2 strikes retirados"
+    assert app.twitch.untimeouts == ["u1"]
+    assert not (ROOT / "fp.jsonl").exists()
+
+
+async def test_stats_and_help_fit_in_chat(make_app):
+    from papoibot.commands import HELP
+    app = await make_app()
+    await send(app, msg("hola"))
+    await send(app, msg("!papoi stats", user="m", login="mod1", badges={"moderator"}))
+    await send(app, msg("!papoi ayuda", user="m", login="mod1", badges={"moderator"}))
+    await app.flush_chat()
+    assert app.twitch.chat[0].startswith("PapoiBot: en 0 min: 1 mensajes, 1 revisados")
+    assert len(HELP) < 450 and app.twitch.chat[1] == f"PapoiBot: {HELP}"
+
+
+# ---------- AutoMod ----------
+
+def held(text, user="u5", login="retenido"):
+    global _n
+    _n += 1
+    return ChatMsg(id=f"h{_n}", user_id=user, login=login, text=text, ts=time.monotonic(), held=True)
+
+
+async def test_automod_denies_clear_offence_without_strike(make_app):
+    app = await make_app()
+    h = held("eres un idiota")
+    await app.on_held(h)
+    await drain(app)
+    assert app.twitch.held == [(h.id, False)]
+    assert app.store.active_strikes("u5", 24, shadow=False, now=app.clock()) == 0
+    assert app.store.stats(0) == {"automod_rechazar": 1}
+
+
+async def test_automod_allows_clear_innocent_and_skips_it_when_it_returns(make_app):
+    app = await make_app()
+    h = held("qué buena jugada")
+    await app.on_held(h)
+    await drain(app)
+    assert app.twitch.held == [(h.id, True)]
+    n = len(app.llm.prompts)
+    await send(app, ChatMsg(id=h.id, user_id="u5", login="retenido", text="qué buena jugada", ts=time.monotonic()))
+    assert len(app.llm.prompts) == n  # vuelve al chat aprobado: no se revisa otra vez
+
+
+async def test_automod_leaves_doubtful_to_mods(make_app):
+    import math
+    app = await make_app()
+    app.llm.logprobs_by_label = {"insulto": math.log(0.6), "ninguna": math.log(0.4)}
+    await app.on_held(held("raro"))
+    await drain(app)
+    assert app.twitch.held == [] and app.alerts.levels() == ["aviso"]
+
+
+async def test_automod_in_shadow_only_alerts(make_app):
+    app = await make_app(shadow=True)
+    await app.on_held(held("eres un idiota"))
+    await drain(app)
+    assert app.twitch.held == [] and app.alerts.levels() == ["sombra"]
+
+
+async def test_automod_already_resolved_is_info(make_app):
+    app = await make_app()
+    app.twitch.fail_held = True
+    await app.on_held(held("eres un idiota"))
+    await drain(app)
+    assert app.alerts.levels() == ["info"]
+
+
+async def test_run_starts_everything_and_shuts_down(make_app):
+    """Arranque completo con Twitch simulado: conecta, suscribe AutoMod, carga emotes, procesa y cierra."""
+    import httpx
+
+    app = await make_app()
+    events = []
+
+    async def connect(on_message):
+        events.append("connect")
+
+    async def listen_automod(on_held):
+        events.append("automod")
+
+    async def channel_info():
+        return "Minecraft", "título"
+
+    async def close():
+        events.append("close")
+
+    app.twitch.connect, app.twitch.listen_automod = connect, listen_automod
+    app.twitch.channel_info, app.twitch.close = channel_info, close
+    app.emotes = Emotes(http=httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, json={"emotes": [{"name": "catJAM"}]}) if "emote-sets" in str(r.url) else httpx.Response(404))))
+    task = asyncio.create_task(app.run())
+    for _ in range(100):
+        await asyncio.sleep(0.01)
+        if "catJAM" in app.emotes.names and app.game:
+            break
+    await app.on_message(msg("catJAM eres un idiota"))
+    await asyncio.wait_for(app.idle(), 5)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    assert events == ["connect", "automod", "close"]
+    assert app.twitch.chat[0] == "PapoiBot activo" and len(app.twitch.deleted) == 1
+    assert "Juego actual: Minecraft" in app.llm.prompts[-1] and "catJAM" not in app.llm.prompts[-1].split("<<USUARIO>>")[1]

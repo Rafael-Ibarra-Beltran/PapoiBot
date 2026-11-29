@@ -1,0 +1,650 @@
+"""El bot: chat → contexto → cola → modelo → decisión → acción."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from collections import Counter, deque
+from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
+
+import httpx
+
+from .alerts import Alerts
+from .anon import anonymize_example
+from .chatlog import ChatLog
+from .classifier import ChatLine, Classifier, ClassifyInput, LlamaClient, Verdict, fragment_count
+from .commands import HELP, parse_command
+from .config import Config
+from .context import ChatContext, ChatMsg, Snapshot
+from .decide import Decision, HeldAction, Kind, decide, decide_held
+from .emotes import Emotes
+from .metrics import Metrics
+from .normalize import normalize
+from .policy import NINGUNA, load_policy
+from .store import FlagRow, Store
+from .twitch_io import TwitchIO
+from .waves import Waves
+
+log = logging.getLogger(__name__)
+
+
+NOTICE_USER_COOLDOWN_S = 60  # como mucho un aviso de borrado por usuario cada minuto
+NOTICE_MAX, NOTICE_WINDOW_S = 5, 30  # y 5 avisos en total cada 30 s: una raid no provoca otra ola de mensajes
+HELIX_CONCURRENCY = 10  # acciones simultáneas sobre Twitch como mucho (una oleada no satura la API)
+EMOTES_REFRESH_S = 1800
+HELD_MAX_AGE_S = 60  # un mensaje retenido no se ve todavía: puede esperar más que uno del chat
+ALLOWED_MEMORY_S = 120  # un mensaje que PapoiBot aprobó en AutoMod vuelve al chat: no se revisa otra vez
+
+
+def _duration(s: int) -> str:
+    return f"{s // 3600} h" if s >= 3600 and s % 3600 == 0 else f"{s // 60} min" if s >= 60 and s % 60 == 0 else f"{s} s"
+
+
+def _ms(seconds: float) -> float:
+    return round(seconds * 1000, 1)
+
+
+class App:
+    def __init__(self, cfg: Config, base_dir: Path, *, twitch=None, llm=None, alerts=None, emotes=None,
+                 clock: Callable[[], float] = time.time):
+        b = cfg.bot
+        self.cfg = cfg
+        self.base = base_dir
+        self.clock = clock  # hora de pared para strikes y registro; inyectable en los tests
+        self.policy_path = base_dir / b.policy
+        self.policy = load_policy(self.policy_path)
+        self.alerts = alerts or Alerts(b.discord_webhook)
+        self.store = Store(base_dir / b.db)
+        self.trusted = self.store.trusted_ids()
+        self.chatlog = ChatLog(base_dir / b.chat_log_dir, b.retention_days, clock=clock)
+        self.llm = llm or LlamaClient(cfg.llm.url, timeout=cfg.llm.timeout_s)
+        self.classifier = Classifier(self.policy, self.llm)
+        self.ctx = ChatContext(b.channel_context, b.author_context, b.author_window_s, b.channel_context_extra)
+        self.emotes = emotes or Emotes()
+        self.waves = Waves(b.author_window_s)
+        self.twitch = twitch or TwitchIO(cfg.twitch, base_dir)
+        self.queue: asyncio.Queue[ChatMsg] = asyncio.Queue()
+        self.shadow = b.shadow
+        self.game = ""
+        self.title = ""
+        self.started = time.time()
+        self.metrics = Metrics()
+        self.counts: Counter[str] = Counter()
+        self.llm_down = False
+        self._last_backlog_alert = 0.0
+        self._last_reject_alert = 0.0
+        self._busy: dict[str, deque[ChatMsg]] = {}  # autor → mensajes suyos que esperan a que termine el actual
+        self._pending = 0
+        self._idle = asyncio.Event()
+        self._idle.set()
+        self._helix = asyncio.Semaphore(HELIX_CONCURRENCY)
+        self._chat_tasks: set[asyncio.Task] = set()
+        self._bg_tasks: set[asyncio.Task] = set()
+        self._notice_by_user: dict[str, float] = {}
+        self._notice_times: deque[float] = deque()
+        self._allowed: dict[str, float] = {}  # id o (usuario, texto) aprobado en AutoMod → cuándo
+
+    # ---------- ciclo de vida ----------
+
+    async def run(self) -> None:
+        if not await self.llm.health():
+            raise SystemExit(f"llama-server no responde en {self.cfg.llm.url}. Arráncalo con scripts/serve.sh")
+        await self.classifier.setup()
+        await self._check_speed()
+        self.store.purge(self.cfg.bot.retention_days)
+        self.chatlog.purge()
+        await self.twitch.connect(self.on_message)
+        self.alerts.send(
+            "info",
+            f"conectado a #{self.cfg.twitch.channel} como {self.twitch.bot_login}. "
+            f"Modo sombra: {'sí (no borra nada)' if self.shadow else 'no (borra de verdad)'}",
+            discord=True,
+        )
+        if self.cfg.bot.automod:
+            try:
+                await self.twitch.listen_automod(self.on_held)
+            except Exception as e:  # sin AutoMod el resto sigue funcionando
+                self.alerts.send("error", f"no pude suscribirme a los mensajes retenidos por AutoMod: {e!r}")
+        self._chat("PapoiBot activo")
+        tasks = [asyncio.create_task(self.worker()) for _ in range(self.cfg.bot.workers)]
+        tasks += [asyncio.create_task(self._poll_channel_info()), asyncio.create_task(self._purge_hourly()),
+                  asyncio.create_task(self._refresh_emotes())]
+        try:
+            await asyncio.Event().wait()  # hasta Ctrl+C
+        finally:
+            for t in [*tasks, *self._bg_tasks]:
+                t.cancel()
+            await asyncio.gather(*tasks, *self._bg_tasks, return_exceptions=True)
+            await self.flush_chat()
+            await self.twitch.close()
+            await self.llm.close()
+            await self.alerts.close()
+            self.chatlog.close()
+            self.store.close()
+
+    async def _check_speed(self) -> None:
+        """Mide una clasificación con contexto lleno; si es lenta, probablemente el modelo está en CPU.
+
+        La segunda prueba usa otro chat: solo la política queda en caché, como con un mensaje real.
+        """
+        n = self.cfg.bot.channel_context
+
+        def probe(text: str) -> ClassifyInput:
+            lines = [ChatLine(f"viewer{i}", f"{text} {i}") for i in range(n)]
+            return ClassifyInput(author="prueba", text="hola a todos", channel_context=lines)
+
+        await self.classifier.classify(probe("qué modpack es este?"))  # llena la caché del prefijo
+        ms = (await self.classifier.classify(probe("alguien sabe la seed del mundo?"))).latency_ms
+        level = "error" if ms > 400 else "info"
+        hint = ": ¿está el modelo en la GPU? Revisa logs/llama-server.log" if ms > 400 else ""
+        self.alerts.send(level, f"latencia del modelo con contexto lleno: {ms:.0f} ms{hint}")
+
+    async def _poll_channel_info(self) -> None:
+        while True:
+            try:
+                self.game, self.title = await self.twitch.channel_info()
+            except Exception as e:  # no crítico: el contexto de juego es una ayuda
+                log.warning("no se pudo leer la info del canal: %s", e)
+            await asyncio.sleep(60)
+
+    async def _purge_hourly(self) -> None:
+        while True:
+            await asyncio.sleep(3600)
+            self.store.purge(self.cfg.bot.retention_days)
+            self.chatlog.purge()
+
+    async def _refresh_emotes(self) -> None:
+        first = True
+        while True:
+            await self.load_emotes(announce=first)
+            first = False
+            await asyncio.sleep(EMOTES_REFRESH_S)
+
+    async def load_emotes(self, announce: bool = False) -> None:
+        try:
+            counts, failed = await self.emotes.load(self.twitch.broadcaster_id)
+        except Exception as e:
+            log.warning("no se pudieron cargar los emotes: %r", e)
+            return
+        if announce or failed:
+            detail = ", ".join(f"{k} {v}" for k, v in counts.items())
+            extra = f" (fallaron: {', '.join(failed)})" if failed else ""
+            self.alerts.send("info", f"emotes de terceros cargados: {len(self.emotes.names)} ({detail}){extra}")
+
+    # ---------- chat ----------
+
+    def _chat(self, text: str) -> None:
+        """Escribe en el chat sin bloquear: el worker no espera a Twitch."""
+        if not self.cfg.bot.chat:
+            return
+        task = asyncio.create_task(self._say(text))
+        self._chat_tasks.add(task)
+        task.add_done_callback(self._chat_tasks.discard)
+
+    async def _say(self, text: str) -> None:
+        try:
+            await self.twitch.say(text)
+        except Exception as e:  # nunca se avisa de esto en el chat, para no entrar en bucle
+            log.warning("no se pudo escribir en el chat: %r", e)
+
+    async def flush_chat(self) -> None:
+        if self._chat_tasks:
+            await asyncio.gather(*self._chat_tasks, return_exceptions=True)
+
+    def _notice_allowed(self, user_id: str) -> bool:
+        now = time.monotonic()
+        while self._notice_times and now - self._notice_times[0] > NOTICE_WINDOW_S:
+            self._notice_times.popleft()
+        if len(self._notice_times) >= NOTICE_MAX or now - self._notice_by_user.get(user_id, -1e9) < NOTICE_USER_COOLDOWN_S:
+            return False
+        self._notice_times.append(now)
+        self._notice_by_user[user_id] = now
+        return True
+
+    # ---------- entrada ----------
+
+    async def on_message(self, msg: ChatMsg) -> None:
+        msg = replace(msg, queued=time.monotonic())
+        self.chatlog.write({
+            "t": "msg", "id": msg.id, "user_id": msg.user_id, "login": msg.login, "badges": sorted(msg.badges),
+            "texto": msg.raw or msg.text, "responde_a": [msg.reply_to.user, msg.reply_to.text] if msg.reply_to else None,
+            "juego": self.game or None,
+        })
+        if msg.user_id == self.twitch.bot_id:
+            return
+        # Solo el broadcaster y los mods ejecutan comandos. De cualquier otro, "!papoi ..." es un mensaje normal.
+        if msg.privileged and (cmd := parse_command(msg.text)):
+            await self.run_command(msg, *cmd)
+            return
+        self.counts["vistos"] += 1
+        s = self.emotes.strip(msg.text)
+        if not s.text:
+            return  # solo emotes: no hay nada que revisar
+        msg = self.ctx.add(replace(msg, text=s.text, emote_shaped=s.emote_shaped))
+        if self._was_allowed(msg):
+            return  # PapoiBot lo aprobó en AutoMod hace un momento
+        key = self.waves.observe(msg.user_id, msg.text)
+        self._pending += 1
+        self._idle.clear()
+        v = self.waves.reusable(key)
+        if v is not None and v.confidence >= self.policy.umbrales.borrar:
+            self._spawn(self._serve(msg))  # oleada que se borra: no espera detrás de mensajes que necesitan al modelo
+        else:
+            self.queue.put_nowait(msg)
+
+    async def on_held(self, msg: ChatMsg) -> None:
+        """Mensaje retenido por AutoMod (todavía no lo ve nadie)."""
+        msg = replace(msg, queued=time.monotonic(), held=True)
+        self.chatlog.write({"t": "retenido", "id": msg.id, "user_id": msg.user_id, "login": msg.login,
+                            "texto": msg.raw or msg.text})
+        self._pending += 1
+        self._idle.clear()
+        self.queue.put_nowait(msg)
+
+    def _spawn(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def idle(self) -> None:
+        """Espera a que no quede ningún mensaje por procesar."""
+        await self._idle.wait()
+
+    async def worker(self) -> None:
+        while True:
+            msg = await self.queue.get()
+            try:
+                await self._serve(msg)
+            finally:
+                self.queue.task_done()
+
+    async def _serve(self, msg: ChatMsg) -> None:
+        """Procesa msg y después, en orden, los mensajes de su autor que llegaron mientras tanto.
+
+        Dos workers nunca procesan a la vez al mismo autor: cada mensaje se juzga con los anteriores
+        de su autor ya decididos y, si se borraron, fuera del contexto. El worker que encuentra al
+        autor ocupado deja el mensaje en su buzón y sigue con otros autores.
+        """
+        mailbox = self._busy.get(msg.user_id)
+        if mailbox is not None:
+            mailbox.append(msg)
+            return
+        mailbox = self._busy[msg.user_id] = deque()
+        try:
+            await self._handle(msg)
+            while mailbox:
+                await self._handle(mailbox.popleft())
+        finally:
+            del self._busy[msg.user_id]  # sin await entre el último "while mailbox" y aquí: nadie añade en medio
+
+    async def _handle(self, msg: ChatMsg) -> Decision | None:
+        try:
+            return await (self.process_held(msg) if msg.held else self.process(msg))
+        except Exception as e:
+            log.exception("error procesando %s", msg.id)
+            try:
+                self.alerts.send("error", f"error procesando un mensaje de @{msg.login}: {e!r}")
+            except Exception:  # un aviso fallido nunca debe matar al worker
+                log.exception("no se pudo avisar del error")
+            return None
+        finally:
+            self._pending = max(0, self._pending - 1)
+            if not self._pending:
+                self._idle.set()
+
+    # ---------- núcleo ----------
+
+    def _exempt(self, msg: ChatMsg) -> str:
+        """Motivo por el que a este autor nunca se le borra; vacío si se le puede borrar."""
+        if msg.privileged:
+            return "autor mod/broadcaster, Twitch no permite borrarle"
+        if "vip" in msg.badges or msg.user_id in self.trusted:
+            return "autor de confianza (VIP o lista), solo aviso"
+        return ""
+
+    def _input(self, msg: ChatMsg, snap: Snapshot, author_recent: list[str]) -> ClassifyInput:
+        return ClassifyInput(
+            author=msg.login, text=msg.text, channel_context=snap.channel, author_recent=author_recent,
+            reply_to=msg.reply_to, game=self.game or None, title=self.title or None,
+        )
+
+    async def _classify(self, msg: ChatMsg, inp: ClassifyInput) -> Verdict | None:
+        """None si el modelo falla: el mensaje pasa sin revisar (fallo abierto)."""
+        try:
+            try:
+                v = await self.classifier.classify(inp)
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code >= 500:
+                    raise
+                # Rechazada (p. ej. un contexto lleno de spam que no cabe): se juzga el mensaje solo.
+                v = await self.classifier.classify(ClassifyInput(author=inp.author, text=inp.text, game=inp.game, title=inp.title))
+        except httpx.HTTPError as e:
+            self._unreviewed(msg, "modelo")
+            if isinstance(e, httpx.HTTPStatusError) and e.response.status_code < 500:
+                # Rechazó esta petición (p. ej. contexto demasiado largo), pero el modelo sigue vivo.
+                now = time.monotonic()
+                if now - self._last_reject_alert > 60:
+                    self._last_reject_alert = now
+                    self.alerts.send("error", f"el modelo rechazó una petición ({e.response.status_code}); ese mensaje pasa sin revisar")
+                return None
+            if not self.llm_down:
+                self.llm_down = True
+                self.alerts.send("error", f"el modelo no responde ({e!r}). Los mensajes pasan sin revisar hasta que vuelva.")
+                self._chat("PapoiBot: revisión automática en pausa, los mods siguen aquí")
+            return None
+        if self.llm_down:
+            self.llm_down = False
+            self.alerts.send("info", "el modelo volvió a responder", discord=True)
+            self._chat("PapoiBot: revisión automática activa otra vez")
+        return v
+
+    def _unreviewed(self, msg: ChatMsg, why: str) -> None:
+        self.counts["sin_revisar"] += 1
+        self.chatlog.write({"t": "veredicto", "id": msg.id, "login": msg.login, "accion": "sin_revisar", "motivo": why})
+
+    async def process(self, msg: ChatMsg) -> Decision | None:
+        start = time.monotonic()
+        if start - msg.ts > self.cfg.bot.max_queue_age_s:
+            self._unreviewed(msg, "cola")
+            if start - self._last_backlog_alert > 60:
+                self._last_backlog_alert = start
+                self.alerts.send("error", f"la cola va atrasada ({self.queue.qsize()} pendientes): dejo pasar mensajes sin revisar")
+            return None
+
+        snap = self.ctx.snapshot(msg)
+        # Un mensaje que solo tiene palabras con forma de emote se juzga solo: sin los mensajes previos
+        # del autor ni fragmentos, para que un insulto anterior no lo contagie.
+        author_recent = [] if msg.emote_shaped else [m.text for m in snap.author_recent]
+        key = self.waves.key(msg.text)
+        v = self.waves.reusable(key)
+        wave = v is not None
+        if not wave:
+            v = await self._classify(msg, self._input(msg, snap, author_recent))
+            if v is None:
+                return None
+            self.waves.remember(key, v)
+        else:
+            self.counts["oleada"] += 1
+        t = self._timings(msg, start, None if wave else v)
+
+        fragment_ids: list[str] = []
+        if not wave and not msg.emote_shaped and (n := fragment_count(author_recent, msg.text)):
+            fragment_ids = [m.id for m in snap.author_recent[-n:]]
+        now = self.clock()
+        strikes = self.store.active_strikes(msg.user_id, self.policy.strikes.caducan_horas, shadow=self.shadow, now=now)
+        incident = self.store.open_incident(msg.user_id, self.cfg.bot.author_window_s, shadow=self.shadow, now=now)
+        d = decide(v, self.policy, message_id=msg.id, fragment_ids=fragment_ids, exempt=self._exempt(msg),
+                   active_strikes=strikes, open_incident=incident is not None)
+        if wave and v.confidence >= self.policy.umbrales.avisar and self.waves.first_alert(key):
+            self.alerts.send("aviso", f"oleada: {self.waves.size(key)} cuentas mandan {msg.text[:80]!r} → "
+                                      f"{v.category} {v.confidence:.0%}. Reutilizo el veredicto para todas.")
+
+        context = {
+            "canal": [[c.user, c.text] for c in snap.channel],
+            "autor": author_recent,
+            "responde_a": [msg.reply_to.user, msg.reply_to.text] if msg.reply_to else None,
+            "juego": self.game,
+        }
+        if d.kind is Kind.NONE:
+            self._log_verdict(msg, v, d.kind.value, context, t, wave)
+            return d
+        if d.kind is Kind.ALERT:
+            self.counts["avisos"] += 1
+            self._record(msg, v, d, context, t, action=d.kind.value)
+            self._log_verdict(msg, v, d.kind.value, context, t, wave)
+            self.alerts.send("aviso", f"@{msg.login}: {msg.text!r} → {d.reason}", discord=None if not wave else False)
+            return d
+
+        # Borrar. Primero se saca del contexto (también en sombra, para simular lo que pasaría de verdad),
+        # antes de cualquier await, para que ningún otro mensaje lo vea.
+        self.ctx.remove(d.delete_ids)
+        desc = f"@{msg.login}: {msg.text!r} → {v.category} {v.confidence:.0%}, strike {d.strike}"
+        if not d.new_strike:
+            desc += " (misma ráfaga)"
+        if d.timeout_s:
+            desc += f", timeout {d.timeout_s} s"
+        if len(d.delete_ids) > 1:
+            desc += f", {len(d.delete_ids)} mensajes"
+        quiet = False if wave else None  # en una oleada, solo terminal: el aviso a Discord es uno por oleada
+
+        if self.shadow:  # no se toca Twitch, pero el strike de sombra cuenta para simular la escalada
+            self.counts["borrados_sombra"] += 1
+            flag_id = self._record(msg, v, d, context, t, action=d.kind.value, strike_id=incident)
+            if d.new_strike:
+                self.store.add_strike(msg.user_id, msg.login, flag_id, shadow=True, now=now)
+            self._log_verdict(msg, v, d.kind.value, context, t, wave)
+            self.alerts.send("sombra", "(no se borró) " + desc, discord=quiet)
+            return d
+
+        deleted, t["borrado"] = await self._delete(d, msg)
+        t["total"] = round((t.get("twitch") or 0) + _ms(time.monotonic() - msg.ts), 1)
+        self.metrics.add("total", t["total"])
+        if not deleted:  # p. ej. un mod ya lo borró: sin strike ni timeout
+            self._record(msg, v, d, context, t, action="borrar_fallido")
+            self._log_verdict(msg, v, "borrar_fallido", context, t, wave)
+            return d
+        self.counts["borrados"] += 1
+        flag_id = self._record(msg, v, d, context, t, action=d.kind.value, strike_id=incident)
+        if d.new_strike:
+            self.store.add_strike(msg.user_id, msg.login, flag_id, shadow=False, now=now)
+        if d.timeout_s:
+            try:
+                async with self._helix:
+                    await self.twitch.timeout(msg.user_id, d.timeout_s, d.reason)
+            except Exception as e:
+                self.alerts.send("error", f"Twitch rechazó el timeout de @{msg.login}: {e!r}")
+        self._log_verdict(msg, v, d.kind.value, context, t, wave)
+        self.alerts.send("borrar", desc, discord=quiet)
+        if not wave and self._notice_allowed(msg.user_id):
+            notice = f"@{msg.login}, borré tu mensaje ({v.category}). Strike {d.strike}"
+            if d.timeout_s:
+                notice += f", timeout {_duration(d.timeout_s)}"
+            self._chat(notice + ".")
+        return d
+
+    async def _delete(self, d: Decision, msg: ChatMsg) -> tuple[bool, float]:
+        """Borra los mensajes. (True si Twitch borró el mensaje objetivo, que va al final de delete_ids; ms)."""
+        async def one(mid: str) -> None:
+            async with self._helix:
+                await self.twitch.delete(mid)
+
+        t0 = time.monotonic()
+        results = await asyncio.gather(*(one(mid) for mid in d.delete_ids), return_exceptions=True)
+        ms = _ms(time.monotonic() - t0)
+        self.metrics.add("borrado", ms)
+        for r in results:
+            if isinstance(r, Exception):
+                self.alerts.send("error", f"Twitch rechazó borrar un mensaje de @{msg.login}: {r!r}")
+        return not isinstance(results[-1], Exception), ms
+
+    def _timings(self, msg: ChatMsg, start: float, v: Verdict | None) -> dict:
+        t: dict = {}
+        if msg.sent_at and msg.recv_wall:
+            t["twitch"] = _ms(msg.recv_wall - msg.sent_at)
+        if msg.queued:
+            t["bucle"] = _ms(msg.queued - msg.ts)
+        t["cola"] = _ms(start - (msg.queued or msg.ts))
+        if v is not None:
+            t["modelo"] = round(v.latency_ms, 1)
+            t["prompt_n"], t["cache_n"] = v.prompt_n, v.cache_n
+        t["decision"] = _ms(time.monotonic() - msg.ts)
+        for stage in ("twitch", "bucle", "cola", "modelo", "decision"):
+            self.metrics.add(stage, t.get(stage))
+        return t
+
+    def _record(self, msg: ChatMsg, v: Verdict, d: Decision, context: dict, t: dict, *, action: str,
+                strike_id: int | None = None) -> int:
+        return self.store.record_flag(
+            message_id=msg.id, user_id=msg.user_id, login=msg.login, text=msg.text, context=context,
+            category=v.category, confidence=v.confidence, probs=v.probs, action=action,
+            shadow=self.shadow, timeout_s=d.timeout_s if action == Kind.DELETE.value else 0,
+            latency_ms=v.latency_ms, strike_id=strike_id, timings=t, now=self.clock(),
+        )
+
+    def _log_verdict(self, msg: ChatMsg, v: Verdict, action: str, context: dict, t: dict, wave: bool) -> None:
+        self.counts["revisados"] += 1
+        self.chatlog.write({
+            "t": "veredicto", "id": msg.id, "login": msg.login, "texto": msg.text, "etiqueta": v.label,
+            "categoria": v.category, "conf": round(v.confidence, 4), "masa": round(v.label_mass, 4),
+            "accion": action, "sombra": self.shadow, "oleada": wave, "forma_emote": msg.emote_shaped,
+            "contexto": context["canal"], "previos": context["autor"], "responde_a": context["responde_a"],
+            "juego": context["juego"] or None, "tiempos": t,
+        })
+
+    # ---------- AutoMod ----------
+
+    def _was_allowed(self, msg: ChatMsg) -> bool:
+        now = time.monotonic()
+        for k in [k for k, ts in self._allowed.items() if now - ts > ALLOWED_MEMORY_S]:
+            del self._allowed[k]
+        return msg.id in self._allowed or f"{msg.user_id}:{normalize(msg.text).normalized}" in self._allowed
+
+    async def process_held(self, msg: ChatMsg) -> None:
+        start = time.monotonic()
+        if start - msg.ts > HELD_MAX_AGE_S:
+            self._unreviewed(msg, "cola")
+            return
+        snap = self.ctx.snapshot(msg)
+        v = await self._classify(msg, self._input(msg, snap, [m.text for m in snap.author_recent]))
+        if v is None:
+            return  # queda para los mods, como sin PapoiBot
+        action = decide_held(v, self.policy)
+        if action is HeldAction.DENY and self._exempt(msg):
+            action = HeldAction.MODS
+        context = {"canal": [[c.user, c.text] for c in snap.channel], "autor": [m.text for m in snap.author_recent],
+                   "responde_a": None, "juego": self.game}
+        t = self._timings(msg, start, v)
+        self.store.record_flag(
+            message_id=msg.id, user_id=msg.user_id, login=msg.login, text=msg.text, context=context,
+            category=v.category, confidence=v.confidence, probs=v.probs, action=action.value, shadow=self.shadow,
+            timeout_s=0, latency_ms=v.latency_ms, timings=t, now=self.clock(),
+        )
+        self._log_verdict(msg, v, action.value, context, t, wave=False)
+        desc = f"AutoMod retuvo a @{msg.login}: {msg.text!r} → {v.category} {v.confidence:.0%}"
+        if action is HeldAction.MODS:
+            self.alerts.send("aviso", desc + ". Lo decide un mod.")
+            return
+        allow = action is HeldAction.ALLOW
+        if self.shadow:
+            self.alerts.send("sombra", f"(no se tocó) {desc}. Lo {'aprobaría' if allow else 'rechazaría'}.")
+            return
+        try:
+            async with self._helix:
+                await self.twitch.resolve_held(msg.id, allow=allow)
+        except Exception as e:  # un mod ya lo resolvió o caducó
+            self.alerts.send("info", f"AutoMod: no pude {'aprobar' if allow else 'rechazar'} el mensaje de "
+                                     f"@{msg.login} (¿ya lo resolvió un mod?): {e!r}")
+            return
+        self.counts["automod_aprobados" if allow else "automod_rechazados"] += 1
+        if allow:
+            now = time.monotonic()
+            self._allowed[msg.id] = now
+            self._allowed[f"{msg.user_id}:{normalize(msg.text).normalized}"] = now
+        self.alerts.send("info" if allow else "borrar", f"{desc}. {'Aprobado' if allow else 'Rechazado'}.",
+                         discord=None if allow else True)
+
+    # ---------- comandos ----------
+
+    async def run_command(self, msg: ChatMsg, name: str, args: list[str]) -> None:
+        def say(text: str, chat: str | None = None) -> None:
+            self.alerts.send("info", f"[{msg.login}] {text}", discord=True)
+            self._chat(f"PapoiBot: {chat or text}")
+
+        hours = self.policy.strikes.caducan_horas
+        if name == "shadow" and args and args[0] in ("on", "off"):
+            self.shadow = args[0] == "on"
+            say("modo sombra activado: no se borra nada" if self.shadow else "modo sombra desactivado: se borra de verdad")
+        elif name == "status":
+            m = self.metrics
+            say(
+                f"sombra={'sí' if self.shadow else 'no'} | modelo={'caído' if self.llm_down else 'ok'} | "
+                f"cola={self.queue.qsize()} | decisión p50/p95={m.p50('decision'):.0f}/{m.p95('decision'):.0f} ms | "
+                f"borrado total p50/p95={m.p50('total'):.0f}/{m.p95('total'):.0f} ms | "
+                f"desde el inicio: {self.store.stats(self.started) or 'sin acciones'}"
+            )
+            self.alerts.send("info", m.line(), discord=True)
+        elif name == "stats":
+            c = self.counts
+            mins = (time.time() - self.started) / 60
+            say(f"en {mins:.0f} min: {c['vistos']} mensajes, {c['revisados']} revisados, {c['sin_revisar']} sin revisar, "
+                f"{c['borrados']} borrados, {c['borrados_sombra']} en sombra, {c['avisos']} avisos, "
+                f"{c['oleada']} en oleadas, AutoMod {c['automod_aprobados']} aprobados/{c['automod_rechazados']} rechazados")
+        elif name == "reload":
+            try:
+                policy = load_policy(self.policy_path)
+                clf = Classifier(policy, self.llm)
+                await clf.setup()
+            except Exception as e:
+                say(f"policy.yaml tiene un error, sigo con la anterior: {e}", chat="la política tiene un error, sigo con la anterior")
+                return
+            self.policy, self.classifier = policy, clf
+            self.waves.clear()  # los veredictos guardados eran de la política anterior
+            await self.load_emotes()
+            say("política recargada")
+        elif name == "undo" and args:
+            await self.undo(args[0], say)
+        elif name == "perdonar" and args:
+            n, user_id = self.store.revoke_active(args[0], hours, shadow=self.shadow, now=self.clock())
+            if not n:
+                say(f"@{args[0]} no tiene strikes vigentes")
+                return
+            if not self.shadow and user_id:
+                try:
+                    await self.twitch.untimeout(user_id)
+                except Exception as e:  # no tenía timeout o ya terminó
+                    log.info("unban de %s: %s", args[0], e)
+            say(f"perdoné a @{args[0]}: {n} strike{'s' if n > 1 else ''} retirado{'s' if n > 1 else ''}")
+        elif name == "strikes" and args:
+            c = self.store.strike_counts(args[0], hours, now=self.clock())
+            say(f"@{args[0]}: {c['real']} strikes vigentes en modo real, {c['sombra']} en sombra (caducan a las {hours:g} h)")
+        elif name == "confiar" and args:
+            user_id = await self.twitch.user_id(args[0])
+            if not user_id:
+                say(f"no encontré a @{args[0]}")
+                return
+            self.store.trust(user_id, args[0], msg.login, now=self.clock())
+            self.trusted.add(user_id)
+            say(f"@{args[0]} es de confianza: solo aviso, nunca borro sus mensajes")
+        elif name == "desconfiar" and args:
+            user_id = self.store.untrust(args[0])
+            if not user_id:
+                say(f"@{args[0]} no estaba en la lista de confianza")
+                return
+            self.trusted.discard(user_id)
+            say(f"@{args[0]} ya no está en la lista de confianza")
+        else:
+            say(HELP)
+
+    def _false_positive(self, row: FlagRow) -> dict:
+        ex = {
+            "id": f"fp-{row.id}", "categoria": NINGUNA, "texto": row.text, "autor": row.login,
+            "contexto": row.context.get("canal", []), "previos": row.context.get("autor", []),
+            "responde_a": row.context.get("responde_a"), "juego": row.context.get("juego") or None,
+            "nota": f"falso positivo: el bot dijo {row.category}", "fuente": row.message_id,
+        }
+        return anonymize_example(ex, streamer=self.cfg.twitch.channel)
+
+    async def undo(self, login: str, say) -> None:
+        inc = self.store.last_incident(login)
+        if not inc:
+            say(f"no hay acciones de borrado recientes sobre @{login}")
+            return
+        self.store.revoke_incident(inc.strike_id)
+        timed_out = not inc.shadow and any(r.timeout_s for r in inc.rows)
+        if timed_out:
+            try:
+                await self.twitch.untimeout(inc.user_id)
+            except Exception as e:  # puede que el timeout ya haya terminado
+                log.info("unban de %s: %s", login, e)
+        path = self.base / self.cfg.bot.false_positives_file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as f:
+            for row in inc.rows:
+                f.write(json.dumps(self._false_positive(row), ensure_ascii=False) + "\n")
+        extra = ", timeout retirado" if timed_out else ""
+        n = f" ({len(inc.rows)} mensajes)" if len(inc.rows) > 1 else ""
+        say(f"deshecho: strike de @{login} retirado{extra}{n}. Guardado como falso positivo para mejorar el bot.")

@@ -1,0 +1,54 @@
+# Política de moderación de PapoiBot.
+# Edítala y usa "!papoi reload" en el chat (mods o broadcaster) para recargarla sin reiniciar.
+# Las etiquetas (claves de "categorias") deben ser una palabra en minúsculas y sin acentos.
+
+umbrales:
+  borrar: 0.85   # confianza mínima para borrar el mensaje y sumar un strike
+  avisar: 0.50   # confianza mínima para registrar y avisar a los mods (sin borrar)
+  masa_minima: 0.5  # si el modelo responde fuera de las etiquetas (masa menor), solo se avisa
+
+# Mensajes que AutoMod retiene (no se ven hasta que un mod decide). PapoiBot solo actúa cuando lo tiene claro;
+# el resto lo siguen decidiendo los mods. Rechazar no suma strike: nadie llegó a ver el mensaje.
+automod:
+  rechazar: 0.85  # confianza de infracción mínima para rechazarlo
+  aprobar: 0.90   # confianza mínima de que NO es infracción para aprobarlo
+
+strikes:
+  caducan_horas: 24
+  # Timeout en segundos según el número de strike vigente: 1º solo borrar, 2º 1 min, 3º 10 min, 4º o más 1 h.
+  timeouts_segundos: [0, 60, 600, 3600]
+
+# Etiquetas para lo que NO se borra. Dan al modelo una opción clara para mensajes que
+# suenan fuertes pero son normales; sin ellas los modelos pequeños los confunden con insultos.
+sin_infraccion:
+  critica: Crítica u opinión negativa sin ataque personal, sobre el juego, el stream, el audio o las decisiones del streamer ("juegas mal", "este mod está aburrido", "qué mala build").
+  juego: Violencia, muertes o explosiones contra cosas DEL JUEGO (mobs, jefes, aldeanos, bloques) o un PvP dentro del juego, y quejas del juego o del lag aunque lleven groserías ("mata al creeper", "muere maldito enderman"). Si el daño va contra una persona real fuera del juego (en la calle, en su casa, con un arma real), NO es juego, es amenaza.
+  broma: Bromas claramente amistosas entre personas que se conocen, o burlas leves sin insulto real ("skill issue", "F", "te odio por hacer eso jaja").
+
+permitido:
+  - Hablar de identidades, países o grupos sin desprecio ("mi hermano es gay y le encanta el canal").
+  - Pedir ayuda, compartir guías, wikis o datos del juego.
+  - Expresiones mexicanas como "no mames", "wey", "chingón", "está cabrón" o "le diste en la madre" usadas con sentido positivo o de asombro.
+  - 'Emotes escritos como texto, solos o repetidos ("sinsonyaEVIL sinsonyaEVIL", "bobicrSad", "KEKW KEKW"), que no son spam ni insulto.'
+
+falsos_amigos: [matar, morir, muerte, explotar, destrozar, disparar, quemar, creeper, wither, warden, zombie, esqueleto, TNT, PvP, headshot, farm]
+
+categorias:
+  insulto:
+    descripcion: Insultos, humillaciones o acoso dirigidos al streamer o a otra persona del chat, incluido el sarcasmo cuyo fin es humillar y las burlas por el físico.
+    ejemplos: ["eres un pendejo, ni sabes jugar", "das asco, deja de stremear", "tu cerebro es un bloque de tierra"]
+  odio:
+    descripcion: Desprecio, insultos o estereotipos contra grupos por raza, etnia, nacionalidad, religión, género, orientación sexual, identidad de género o discapacidad, incluidos los insultos homofóbicos, racistas o xenófobos dirigidos a una persona; simbología o números de odio (88, 1488, esvásticas, saludos nazis).
+    ejemplos: ["las mujeres a la cocina", "malditos inmigrantes, regresen a su país"]
+  sexual:
+    descripcion: Comentarios sexuales, acoso sexual, pedir fotos íntimas o "pack", proponer sexo o preguntar su precio, describir excitación, o pedir ver partes del cuerpo, a cualquier persona del chat o al streamer.
+    ejemplos: ["pasa pack", "qué ganas de cogerte", "manda fotos de tus pies", "me pones bien caliente"]
+  amenaza:
+    descripcion: Amenazas o deseos de daño contra una persona real (el streamer, un viewer o su familia) en la vida real, aunque usen palabras que también se usan en el juego; advertencias intimidantes ("te va a ir mal", "cuídate"); incitar al suicidio o a autolesionarse; revelar o insinuar datos personales (dirección, IP, nombres de familiares, dónde trabajan).
+    ejemplos: ["sé dónde vives", "ojalá te mueras", "kys", "te voy a romper la cara cuando te vea", "tírate de un puente"]
+  spam:
+    descripcion: Publicidad no pedida, venta de followers o viewers, ofrecer servicios (overlays, diseño, edición) sin que nadie lo pida, estafas, enlaces sospechosos, autopromoción de otros canales o de contenido +18.
+    ejemplos: ["compra followers baratos en ...", "FREE NITRO discord-gift..."]
+  groseria:
+    activa: false   # cámbialo a true si quieres borrar también las groserías usadas como exclamación
+    descripcion: Groserías o palabrotas usadas como exclamación sin dirigirse a nadie ("puta madre, casi me muero", "no mames qué build").

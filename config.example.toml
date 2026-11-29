@@ -1,0 +1,30 @@
+# Copia este archivo a config.toml y rellena los datos. config.toml no se sube a git.
+
+[twitch]
+# App creada en https://dev.twitch.tv/console/apps
+# URL de redirección OAuth de la app: http://localhost:17563
+client_id = ""
+client_secret = ""            # mejor en .env: TWITCH_CLIENT_SECRET=... (tiene prioridad)
+channel = "tu_canal"          # login del canal que se modera
+token_file = ".tokens.json"   # token de la cuenta del bot; se crea al iniciar sesión la primera vez
+
+[llm]
+url = "http://127.0.0.1:8091" # llama-server (scripts/serve.sh)
+timeout_s = 3.0
+
+[bot]
+shadow = true                 # true = modo sombra: registra lo que haría sin borrar nada
+policy = "policy.yaml"
+db = "papoibot.db"
+false_positives_file = "eval/falsos_positivos.jsonl"
+max_queue_age_s = 3.0         # mensajes que esperen más se dejan pasar (fallo abierto)
+workers = 1                   # igual a PAPOI_PARALLEL de scripts/serve.sh; 1 aprovecha mejor la caché
+channel_context = 15          # mensajes del canal que ve el modelo (como mínimo)
+channel_context_extra = 7     # contexto por bloques de 15 a 22 líneas: reutiliza la caché (0 = ventana fija)
+author_window_s = 30          # ventana para juntar mensajes del mismo autor
+author_context = 5            # máximo de mensajes previos del autor
+retention_days = 30
+discord_webhook = ""          # opcional: URL de webhook de un canal privado de mods
+chat = true                   # el bot escribe en el chat (respuestas a !papoi, avisos de borrado, arranque y caídas)
+chat_log_dir = "logs/chat"    # registro de todo el chat, un .jsonl por día (se borra a los retention_days)
+automod = true                # revisar los mensajes que retiene AutoMod (permiso moderator:manage:automod)

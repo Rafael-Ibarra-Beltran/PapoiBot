@@ -1,0 +1,11 @@
+models/
+.venv/
+__pycache__/
+*.db
+*.db-wal
+*.db-shm
+config.toml
+.env
+.tokens.json
+eval/results/
+logs/
