@@ -58,6 +58,17 @@ MIGRATIONS = [
         ts REAL NOT NULL
     );
     """,
+    # 4: caché de categorías de Twitch (nombre buscado → categoría encontrada)
+    """
+    CREATE TABLE categories (
+        query TEXT PRIMARY KEY COLLATE NOCASE,
+        game_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        ts REAL NOT NULL
+    );
+    """,
+    # 5: historial de títulos del stream (el estilo que imita el modelo al generar uno)
+    "CREATE TABLE titles (title TEXT PRIMARY KEY, ts REAL NOT NULL);",
 ]
 
 
@@ -236,3 +247,26 @@ class Store:
 
     def trusted_ids(self) -> set[str]:
         return {r[0] for r in self.db.execute("SELECT user_id FROM trusted")}
+
+    # ---------- caché de categorías ----------
+
+    def category(self, query: str) -> tuple[str, str] | None:
+        row = self.db.execute("SELECT game_id, name FROM categories WHERE query=?", (query,)).fetchone()
+        return (row[0], row[1]) if row else None
+
+    def save_category(self, query: str, game_id: str, name: str, now: float | None = None) -> None:
+        self.db.execute("INSERT OR REPLACE INTO categories (query, game_id, name, ts) VALUES (?,?,?,?)",
+                        (query, game_id, name, now or time.time()))
+        self.db.commit()
+
+    # ---------- historial de títulos ----------
+
+    def add_title(self, title: str, now: float | None = None, keep: int = 20) -> None:
+        """Guarda un título (si ya estaba, pasa a ser el más reciente) y deja solo los keep últimos."""
+        self.db.execute("INSERT OR REPLACE INTO titles (title, ts) VALUES (?,?)", (title, now or time.time()))
+        self.db.execute("DELETE FROM titles WHERE title NOT IN (SELECT title FROM titles ORDER BY ts DESC LIMIT ?)",
+                        (keep,))
+        self.db.commit()
+
+    def recent_titles(self, n: int) -> list[str]:
+        return [r[0] for r in self.db.execute("SELECT title FROM titles ORDER BY ts DESC LIMIT ?", (n,))]

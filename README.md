@@ -5,7 +5,7 @@
 [![llama.cpp](https://img.shields.io/badge/LLM-llama.cpp-000000)](https://github.com/ggml-org/llama.cpp)
 [![Twitch](https://img.shields.io/badge/Twitch-EventSub-9146FF?logo=twitch&logoColor=white)](https://dev.twitch.tv/docs/eventsub/)
 
-Bot de moderación para el chat de Twitch que corre en tu PC con un modelo de lenguaje local.
+Bot de moderación para el chat de Twitch que corre en tu PC con un modelo de lenguaje local. También cambia la categoría del stream según el juego que tengas abierto o la escena de OBS, y el título desde el chat, escrito a mano o propuesto por el modelo con tu estilo.
 
 PapoiBot lee cada mensaje junto con su contexto: el chat reciente, los mensajes anteriores del autor, el mensaje al que responde y el juego del stream. Borra insultos, odio, contenido sexual, amenazas y spam. Deja pasar la crítica, la violencia dentro del juego y las groserías usadas como exclamación. Los mensajes se clasifican en tu propia GPU y no se envían a ningún servicio de IA externo.
 
@@ -21,6 +21,7 @@ PapoiBot lee cada mensaje junto con su contexto: el chat reciente, los mensajes 
 - [Requisitos](#requisitos)
 - [Instalación](#instalación)
 - [Uso](#uso)
+- [Comandos](#comandos)
 - [Configuración](#configuración)
 - [Registro del chat y etiquetado](#registro-del-chat-y-etiquetado)
 - [Evaluación](#evaluación)
@@ -41,7 +42,9 @@ PapoiBot lee cada mensaje junto con su contexto: el chat reciente, los mensajes 
 - **Integración con AutoMod**: rechaza o aprueba los mensajes que AutoMod retiene cuando la decisión está clara.
 - **Modo sombra**: registra lo que haría sin borrar nada, para probarlo antes de activarlo.
 - **Fallo abierto**: si el modelo se cae o se atrasa, el chat sigue funcionando y los mods reciben un aviso.
-- **Comandos para mods** (`!papoi`): estado, estadísticas, deshacer, perdonar, lista de confianza y recarga de la política.
+- **Categoría automática**: pone la categoría del stream según la escena de OBS o el juego abierto en el PC (Steam y Proton sin configurar nada) y vuelve a Just Chatting al cerrarlo. Respeta los cambios a mano.
+- **Título del stream**: `!papoi titulo` lo cambia a mano o pide al modelo local una propuesta con el estilo de tus títulos anteriores, que se aplica solo si un mod la confirma.
+- **Comandos para mods** (`!papoi`): estado, estadísticas, deshacer, perdonar, lista de confianza, recarga de la política, categoría y título del stream.
 - **Avisos** en la terminal y, de forma opcional, en un canal de Discord por webhook.
 - **Mejora continua**: registra el chat, permite etiquetar casos reales anonimizados y evalúa cada cambio contra un banco de pruebas.
 
@@ -59,6 +62,7 @@ papoibot: @viewer3, borré tu mensaje (sexual). Strike 1.
 papoibot: @viewer8, borré tu mensaje (amenaza). Strike 2, timeout 1 min.
 papoibot: PapoiBot: @viewer4 es de confianza: solo aviso, nunca borro sus mensajes
 papoibot: PapoiBot: revisión automática en pausa, los mods siguen aquí
+papoibot: 🎮 Categoría: PEAK
 ```
 
 ## Cómo funciona
@@ -93,12 +97,50 @@ flowchart TD
    - el resto, y lo retenido por un término bloqueado del canal, lo decide un mod.
 9. **Fallo abierto**: si el modelo no responde o la cola se atrasa más de 3 s, los mensajes pasan sin revisar y se genera una alerta. AutoMod de Twitch sigue siendo la primera capa.
 
+### Categoría automática
+
+Además de moderar, el bot puede poner la categoría del stream según lo que estés mostrando:
+
+```mermaid
+flowchart TD
+    A{"¿La escena activa de OBS está<br/>en [categoria.escenas]?"} -->|"sí"| B["Categoría de la escena<br/>(al momento)"]
+    A -->|"no"| C{"¿Juego abierto?<br/>(procesos cada 20 s)"}
+    C -->|"Steam / Proton"| D["Nombre de la<br/>biblioteca de Steam"]
+    C -->|"otro"| E["Tabla<br/>[categoria.juegos]"]
+    C -->|"ninguno"| F["Just Chatting"]
+    D --> G["Categoría de Twitch<br/>(búsqueda + caché)"]
+    E --> G
+    B --> H{"¿Fijada a mano?"}
+    G --> H
+    F --> H
+    H -->|"no"| I["Cambiar en Twitch<br/>y avisar en el chat si hay directo"]
+    H -->|"sí"| J["Se respeta hasta que<br/>cambie lo detectado"]
+```
+
+1. **Escena de OBS** (`obs.py`): si la escena activa está en `[categoria.escenas]`, manda sobre todo lo demás. El bot se entera al momento por obs-websocket. Al salir de ella a una escena que no está en la lista, vuelve al momento a la categoría del juego abierto.
+2. **Juego abierto** (`games.py`): cada 20 s se miran los procesos del PC. Los juegos de Steam, nativos o con Proton, se reconocen solos por la carpeta de la biblioteca en la que están, y el nombre sale de su ficha de Steam. Proton y los runtimes de Steam no cuentan como juegos. Los demás juegos se reconocen por `[categoria.juegos]`. Con varios abiertos, gana el último que se abrió.
+3. **Sin nada**: `default` (Just Chatting).
+4. **Esperas** (`category.py`): un juego cuenta tras 40 s abierto, y al cerrarlo se esperan 2 min antes de volver a Just Chatting. Así un crash o un reinicio no hacen saltar la categoría.
+5. **Cambios a mano**: si cambias la categoría desde Twitch o con `!papoi categoria <nombre>`, el bot la respeta hasta que cambie el juego o la escena. Lo mismo con la que encuentre al arrancar si no hay ningún juego abierto ni escena de la lista; si los hay, pone la suya, porque la que había suele quedar del último stream. El bot reconoce sus propios cambios y no los confunde con los tuyos.
+6. **Seguridad**: si Twitch no tiene la categoría de un juego, no se toca y sale un aviso. En modo sombra solo registra «cambiaría la categoría a …».
+
+### Título del stream
+
+El título solo cambia por comando, nunca solo:
+
+1. **A mano**: `!papoi titulo <texto>` lo pone tal cual (Twitch admite hasta 140 caracteres).
+2. **Generado** (`titles.py`): `!papoi titulo generar [idea]` le pide al mismo modelo local un título para el juego actual, imitando tus títulos anteriores: los 8 más recientes del canal y los ejemplos fijos de `[titulo]`. El bot guarda cada título que tiene el canal (lo lee cada 60 s) y, la primera vez, toma los de tus directos pasados. El modelo no repite un título que ya usaste y, si la respuesta no sirve, lo intenta otra vez.
+3. **Confirmación**: la propuesta sale en el chat y solo se aplica con `!papoi titulo ok`, de cualquier mod o tuyo, durante 5 min.
+
+El modelo tiene un solo hilo: mientras escribe el título (alrededor de un segundo), la revisión del chat espera.
+
 ## Stack tecnológico
 
 | Área | Tecnología |
 |---|---|
 | Lenguaje | Python 3.13, `asyncio` |
-| Twitch | [twitchAPI](https://github.com/Teekeks/pyTwitchAPI): EventSub por WebSocket, API Helix y OAuth |
+| Twitch | [twitchAPI](https://github.com/Teekeks/pyTwitchAPI): EventSub por WebSocket, API Helix y OAuth (cuenta del bot y, para la categoría, cuenta del canal) |
+| OBS | [simpleobsws](https://github.com/IRLToolkit/simpleobsws) sobre obs-websocket v5 (escena activa) |
 | Modelo | [llama.cpp](https://github.com/ggml-org/llama.cpp) (`llama-server`) con [Gemma 4 E4B-it QAT](https://huggingface.co/unsloth/gemma-4-E4B-it-qat-GGUF) en GGUF |
 | HTTP | [httpx](https://www.python-httpx.org/) |
 | Configuración | TOML (`tomllib`), YAML ([PyYAML](https://pyyaml.org/)), validación con [pydantic](https://docs.pydantic.dev/) |
@@ -113,6 +155,7 @@ flowchart TD
 - Python 3.13 o superior y [uv](https://docs.astral.sh/uv/).
 - Bash para los scripts de `scripts/` (probado en Linux).
 - Una cuenta de Twitch para el bot, con rol de moderador en tu canal, y una app registrada en la consola de desarrolladores de Twitch.
+- Opcional, para la categoría automática: acceso a la cuenta del canal (para autorizarla una vez), OBS Studio 28 o superior (ya trae obs-websocket) si quieres usar escenas, y Steam para que los juegos se reconozcan solos. Funciona en Linux, porque lee los procesos de `/proc`.
 
 ## Instalación
 
@@ -144,6 +187,8 @@ flowchart TD
 
 La primera vez que arranques, se abrirá el navegador para autorizar. **Inicia sesión con la cuenta del bot, no con la tuya.** El token se guarda en `.tokens.json`.
 
+Para la categoría automática hace falta además autorizar la cuenta del canal: ver [Categoría automática](#categoría-automática-categoria).
+
 Cuando el bot necesita un permiso nuevo (por ejemplo, `moderator:manage:automod` para AutoMod), vuelve a abrir el navegador una vez. Si tu navegador tiene abierta la sesión de tu canal, autoriza desde una **ventana privada** o desde un perfil con la sesión del bot. Si autorizas por error con la cuenta del canal, el bot se detiene y te pide borrar `.tokens.json`.
 
 ## Uso
@@ -156,20 +201,7 @@ El script arranca `llama-server` si no está en marcha y después el bot. Ctrl+C
 
 **Para quitar el modo sombra:** haz 2 streams en sombra y etiqueta sus borrados (ver [Registro del chat y etiquetado](#registro-del-chat-y-etiquetado)). Si ninguno fue injusto, pon `shadow = false`.
 
-### Comandos de chat
-
-**Solo el broadcaster y los mods** pueden usarlos. Si los escribe cualquier otra persona, incluidos los VIPs y la lista de confianza, se tratan como un mensaje normal. Las respuestas salen en la terminal, en Discord y en el chat.
-
-| Comando | Qué hace |
-|---|---|
-| `!papoi status` | Modo, estado del modelo, cola, latencias y acciones desde el inicio. El detalle por etapa va a la terminal y a Discord. |
-| `!papoi stats` | Mensajes vistos, revisados, borrados, avisos, oleadas y AutoMod desde el inicio |
-| `!papoi shadow on` / `off` | Activa o desactiva el modo sombra |
-| `!papoi undo <usuario>` | Deshace su último strike (con todos los mensajes de la ráfaga) y el timeout, y lo guarda como falso positivo |
-| `!papoi perdonar <usuario>` | Retira sus strikes vigentes y el timeout, sin guardarlo como falso positivo |
-| `!papoi strikes <usuario>` | Muestra cuántos strikes vigentes tiene |
-| `!papoi confiar <usuario>` / `desconfiar <usuario>` | Lo añade a la lista de confianza (solo aviso, nunca se le borra) o lo quita |
-| `!papoi reload` | Recarga `policy.yaml` y las listas de emotes sin reiniciar |
+Todos los comandos, de chat y de terminal, están en [Comandos](#comandos).
 
 ### Mensajes en el chat
 
@@ -177,7 +209,8 @@ Con `chat = true` en `[bot]` (el valor por defecto), el bot escribe en el chat:
 
 - las respuestas a `!papoi`;
 - un aviso al borrar fuera del modo sombra: «@usuario, borré tu mensaje (categoría). Strike N». Manda como mucho un aviso por usuario cada minuto y 5 avisos cada 30 s, y ninguno por los mensajes de una oleada, para no inundar el chat en una raid;
-- «PapoiBot activo» al arrancar, y un aviso si el modelo se cae o vuelve.
+- «PapoiBot activo» al arrancar, y un aviso si el modelo se cae o vuelve;
+- «🎮 Categoría: …» cuando la categoría automática la cambia, solo en directo (`chat_template` en `[categoria]`).
 
 Con `chat = false`, todo sale solo en la terminal y en Discord.
 
@@ -188,6 +221,93 @@ Twitch puede retrasar 2 s el chat para quien no es mod. Si el bot recibe los men
 1. Fuera de directo y con `shadow = false`, activa en el panel de creador el retraso de chat de 2 s.
 2. Con una cuenta que no sea mod, manda 10 insultos claros. Con otra cuenta que tampoco sea mod, desde otro navegador o una ventana privada, mira el chat.
 3. Déjalo activado si se cumplen las dos condiciones: la segunda cuenta no ve ninguno de los insultos y el total p95 de `!papoi status` es menor de 1,5 s. Si no, desactívalo.
+
+## Comandos
+
+### Comandos de chat
+
+**Solo el broadcaster y los mods** pueden usarlos. Si los escribe cualquier otra persona, incluidos los VIPs y la lista de confianza, se tratan como un mensaje normal. Las respuestas salen en la terminal, en Discord y en el chat. `!papoi` sin nada más equivale a `!papoi status`, y un comando que no existe (o al que le falta el usuario) responde con la lista de comandos.
+
+#### Estado
+
+| Comando | Qué hace |
+|---|---|
+| `!papoi` / `!papoi status` | Modo sombra sí o no, estado del modelo, mensajes en cola, latencias p50/p95 de la decisión y del borrado completo, y acciones desde el inicio. El detalle por etapa (Twitch → bot, cola, modelo, borrado) va a la terminal y a Discord. |
+| `!papoi stats` | Desde el arranque: mensajes vistos, revisados y sin revisar, borrados (reales y en sombra), avisos, mensajes en oleadas y mensajes de AutoMod aprobados y rechazados |
+| `!papoi help` | Lista de comandos (también sale con cualquier comando desconocido) |
+
+#### Moderación
+
+| Comando | Qué hace |
+|---|---|
+| `!papoi shadow on` / `off` | Activa o desactiva el modo sombra sin reiniciar. En sombra el bot registra lo que haría, pero no borra, no da timeouts ni cambia la categoría |
+| `!papoi undo <usuario>` | Deshace su último strike, con todos los mensajes de la ráfaga, y le quita el timeout. Guarda los mensajes como falso positivo en `eval/falsos_positivos.jsonl` para mejorar el bot |
+| `!papoi perdonar <usuario>` | Retira todos sus strikes vigentes y el timeout, sin guardarlo como falso positivo |
+| `!papoi strikes <usuario>` | Cuántos strikes vigentes tiene, en modo real y en sombra, y a las cuántas horas caducan |
+
+#### Lista de confianza
+
+| Comando | Qué hace |
+|---|---|
+| `!papoi confiar <usuario>` | Lo añade a la lista de confianza: sus mensajes solo generan avisos a los mods y nunca se borran. La lista se guarda en la base de datos |
+| `!papoi desconfiar <usuario>` | Lo quita de la lista de confianza |
+
+#### Política y emotes
+
+| Comando | Qué hace |
+|---|---|
+| `!papoi reload` | Recarga `policy.yaml` y las listas de emotes de 7TV, BTTV y FFZ sin reiniciar. Si la política tiene un error, avisa y sigue con la anterior |
+
+#### Categoría del stream
+
+Necesitan la [categoría automática](#categoría-automática-categoria) activada. También valen con tilde: `!papoi categoría`.
+
+| Comando | Qué hace |
+|---|---|
+| `!papoi categoria` | Estado: si es automática o está fija a mano, el juego detectado, la escena de OBS, la categoría que tocaría y la que hay en Twitch |
+| `!papoi categoria <nombre>` | Pone esa categoría (nombre exacto de Twitch o, si no hay, el primer resultado de la búsqueda) y la deja fija hasta que cambie el juego o la escena. En modo sombra solo dice cuál pondría |
+| `!papoi categoria auto` | Quita la categoría fija y vuelve al automático al momento |
+
+#### Título del stream
+
+Necesitan el token de la cuenta del canal (`uv run papoibot auth-canal`). También valen con tilde: `!papoi título`. En modo sombra, `generar` funciona, pero aplicar un título solo dice cuál pondría.
+
+| Comando | Qué hace |
+|---|---|
+| `!papoi titulo` | Muestra el título actual y la propuesta pendiente, si hay una |
+| `!papoi titulo <texto>` | Pone ese título tal cual, con sus `@`, emojis y espacios (máximo 140 caracteres) |
+| `!papoi titulo generar [idea]` | El modelo local propone un título para el juego actual con el estilo de tus títulos anteriores. La idea es opcional: `!papoi titulo generar speedrun con amigos`. Otro `generar` da una propuesta nueva |
+| `!papoi titulo ok` | Aplica la propuesta pendiente. Vale para cualquier mod o para ti, durante 5 min |
+
+### Comandos de terminal
+
+#### Bot
+
+| Comando | Qué hace |
+|---|---|
+| `scripts/run.sh` | Arranca `llama-server` si no está en marcha y después el bot. Ctrl+C detiene los dos. Los argumentos pasan a `papoibot` |
+| `scripts/serve.sh [modelo.gguf]` | Arranca solo `llama-server` en la GPU. Variables: `PAPOI_MODEL`, `PAPOI_LLAMA_PORT` (8091), `PAPOI_PARALLEL` (igual a `workers`) y `PAPOI_LLAMA_EXTRA` |
+| `uv run papoibot [--config ruta]` | Arranca solo el bot, con `llama-server` ya en marcha. Por defecto lee `config.toml` |
+| `uv run papoibot auth-canal` | Autoriza una vez la cuenta del canal para que el bot pueda cambiar la categoría. Guarda el token en `.tokens-canal.json` |
+
+#### Etiquetado
+
+| Comando | Qué hace |
+|---|---|
+| `uv run python scripts/etiquetar.py [logs...]` | Etiqueta casos reales del registro del chat y los añade, anonimizados, al banco de pruebas. Opciones: `--muestra N` (mensajes que dejó pasar a revisar, 30 por defecto), `--canal <login>` (para anonimizarlo como `streamer`), `--dataset` y `--policy` |
+
+#### Evaluación y pruebas
+
+Todas necesitan `llama-server` en marcha (`scripts/serve.sh`), salvo `pytest`. Ejemplos completos en [Evaluación](#evaluación).
+
+| Comando | Qué hace |
+|---|---|
+| `uv run python eval/run_eval.py --dataset <archivos> [--errores] [--min-f1 X]` | Calidad: F1 al borrar sobre el banco de pruebas. `--errores` lista los fallos y `--min-f1` sale con código 1 si no llega |
+| `uv run python eval/run_eval.py --dataset eval/falsos_positivos.jsonl --max-inocentes 0` | Comprueba que ningún falso positivo conocido se vuelve a borrar |
+| `uv run python eval/run_eval.py --bench N [--bloques K]` | Capacidad: N mensajes con 15 líneas de chat (o contexto por bloques de 15 a 15+K) |
+| `uv run python eval/run_eval.py --replay <logs> [--recortar N] [--min-concordancia X]` | Vuelve a clasificar un stream registrado y compara con lo que decidió en directo |
+| `uv run python eval/run_eval.py --check-template` | Comprueba que la plantilla de chat que aplica el bot es idéntica a la del servidor |
+| `uv run pytest` | Pruebas unitarias |
 
 ## Configuración
 
@@ -206,6 +326,57 @@ Parte de [`config.example.toml`](config.example.toml). Las opciones principales 
 | `channel_context_extra` | `7` | Líneas extra del contexto por bloques (`0` = ventana fija) |
 | `max_queue_age_s` | `3.0` | Los mensajes que esperan más pasan sin revisar (fallo abierto) |
 | `retention_days` | `30` | Días que se conservan el registro del chat y la base de datos |
+
+### Categoría automática (`[categoria]`)
+
+Cómo decide la categoría: ver [Cómo funciona](#categoría-automática). Para activarla:
+
+1. `uv run papoibot auth-canal`: inicia sesión con la **cuenta del canal**, no la del bot. Si el navegador tiene abierta la del bot, cierra sesión o usa otro perfil. Twitch solo deja cambiar la categoría y el título con un token del canal. Se guarda en `.tokens-canal.json` (en `.gitignore`), solo con el permiso `channel:manage:broadcast`, y sirve también para `!papoi titulo`. Si falta o caduca, el bot arranca igual, sin categoría automática ni cambios de título, y avisa.
+2. Si usas escenas: en OBS, *Herramientas → Ajustes del servidor WebSocket*, activa el servidor y copia la contraseña a `.env` como `OBS_WEBSOCKET_PASSWORD=...`. Si OBS no está abierto, el bot sigue solo con los procesos y reconecta solo.
+3. En `config.toml`, `enabled = true` en `[categoria]` (ver [`config.example.toml`](config.example.toml)).
+
+| Opción | Por defecto | Descripción |
+|---|---|---|
+| `enabled` | `false` | Activa la categoría automática |
+| `default` | `"Just Chatting"` | Categoría sin juego abierto ni escena de la lista |
+| `poll_s` | `20` | Cada cuántos segundos se miran los procesos |
+| `enter_s` | `40` | Segundos seguidos que un juego tiene que estar abierto para contar |
+| `exit_s` | `120` | Segundos de espera tras cerrar el juego antes de volver a `default` |
+| `chat_template` | `"🎮 Categoría: {categoria}"` | Aviso en el chat al cambiarla, solo en directo (`""` = sin aviso) |
+| `ignorar` | `[]` | AppIDs de Steam o texto de procesos que no son juegos |
+| `obs_url` | `"ws://127.0.0.1:4455"` | Servidor WebSocket de OBS. La contraseña va en `.env` |
+| `token_file` | `".tokens-canal.json"` | Token de la cuenta del canal (categoría y título) |
+| `[categoria.escenas]` | vacía | Escena de OBS → categoría. Manda sobre el juego abierto. Sin escenas, OBS no se usa |
+| `[categoria.juegos]` | vacía | Juegos sin Steam: texto de la línea de comandos del proceso → categoría |
+| `[categoria.renombrar]` | vacía | Juegos de Steam cuyo nombre no coincide con la categoría de Twitch |
+
+```toml
+[categoria.escenas]
+"Minecraft" = "Minecraft"
+"PEAK" = "PEAK"
+"The Seven Deadly Sins" = "The Seven Deadly Sins: Origin"
+
+[categoria.juegos]
+".minecraft" = "Minecraft"
+
+[categoria.renombrar]
+"Final Fantasy IV (3D Remake)" = "Final Fantasy IV"
+```
+
+Usa el nombre **exacto** de la categoría de Twitch. Si no coincide, el bot usa el primer resultado de la búsqueda de Twitch y lo anota en la terminal. Por ejemplo, "The Seven Deadly Sins" a secas da *Knights of Britannia*, no *Origin*. Las categorías encontradas se guardan en la base de datos; si una sale mal, corrígela con el nombre exacto.
+
+### Título (`[titulo]`)
+
+| Opción | Por defecto | Descripción |
+|---|---|---|
+| `ejemplos` | `[]` | Títulos que el modelo imita al generar uno, además de los 8 más recientes del canal |
+
+```toml
+[titulo]
+ejemplos = ["PEAK con amigos 🧗 | si me caigo es culpa del lag", "Origin hasta que el gacha me quiera ✨"]
+```
+
+El historial de títulos se guarda solo en la base de datos (los 20 últimos). Los ejemplos sirven para fijar un estilo que te guste aunque cambies de títulos.
 
 ### `policy.yaml`
 
@@ -305,11 +476,15 @@ papoibot/
 │   ├── normalize.py       # normalización anti-evasión
 │   ├── emotes.py          # emotes de 7TV, BTTV, FFZ y de otros canales
 │   ├── waves.py           # detección de oleadas (raids, copypasta)
-│   ├── store.py           # SQLite: mensajes marcados, strikes, incidentes y lista de confianza
+│   ├── store.py           # SQLite: strikes, incidentes, lista de confianza, categorías y títulos
 │   ├── chatlog.py         # registro diario del chat en JSONL
 │   ├── anon.py            # anonimiza los ejemplos que van al banco de pruebas
 │   ├── alerts.py          # avisos en la terminal y en Discord
 │   ├── commands.py        # comandos !papoi
+│   ├── games.py           # qué juego está abierto: procesos de Steam/Proton y tabla de juegos
+│   ├── category.py        # cuándo cambiar la categoría: esperas, escenas y cambios a mano
+│   ├── obs.py             # escena activa de OBS por obs-websocket
+│   ├── titles.py          # títulos generados por el modelo: prompt con tu estilo y limpieza
 │   ├── metrics.py         # tiempos por etapa (p50 / p95)
 │   └── config.py          # lectura de config.toml y .env
 ├── scripts/
@@ -333,8 +508,8 @@ papoibot/
 
 Además de moderar, se planea que PapoiBot ayude a gestionar el canal:
 
-- [ ] Cambiar la categoría del stream automáticamente según el juego que esté jugando o lo que esté mostrando o tenga abierto en el PC.
-- [ ] Un comando para cambiar el título del stream desde el chat.
+- [x] Cambiar la categoría del stream automáticamente según el juego abierto en el PC y la escena de OBS.
+- [x] Cambiar el título del stream desde el chat, a mano o con una propuesta del modelo local.
 - [ ] Otras utilidades de gestión del canal en la misma línea.
 
 ## Licencia

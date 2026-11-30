@@ -13,6 +13,7 @@ dependencies = [
     "pydantic>=2.14.4",
     "pyyaml>=6.0.4",
     "rich>=15.0.0",
+    "simpleobsws>=1.4.3",
     "twitchapi>=4.5.0",
 ]
 

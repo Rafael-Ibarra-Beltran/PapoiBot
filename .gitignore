@@ -7,5 +7,6 @@ __pycache__/
 config.toml
 .env
 .tokens.json
+.tokens-canal.json
 eval/results/
 logs/

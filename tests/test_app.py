@@ -626,3 +626,212 @@ async def test_run_starts_everything_and_shuts_down(make_app):
     assert events == ["connect", "automod", "close"]
     assert app.twitch.chat[0] == "PapoiBot activo" and len(app.twitch.deleted) == 1
     assert "Juego actual: Minecraft" in app.llm.prompts[-1] and "catJAM" not in app.llm.prompts[-1].split("<<USUARIO>>")[1]
+
+
+# ---------- categoría automática ----------
+
+from papoibot.category import AutoCategory, Category  # noqa: E402
+from papoibot.games import Detected  # noqa: E402
+
+JC = Category("509658", "Just Chatting")
+PEAK = Category("1", "PEAK")
+
+
+class CategoryTwitch(FakeTwitch):
+    def __init__(self):
+        super().__init__()
+        self.categories = {"just chatting": JC, "peak": PEAK, "minecraft": Category("2", "Minecraft")}
+        self.lookups: list[str] = []
+        self.set: list[str] = []
+
+    async def find_category(self, name):
+        self.lookups.append(name)
+        return self.categories.get(name.lower())
+
+    async def set_category(self, game_id):
+        self.set.append(game_id)
+
+
+async def category_app(make_app, shadow=False, current=JC):
+    app = await make_app(shadow=shadow)
+    app.twitch = CategoryTwitch()
+    app.auto = AutoCategory(JC, enter_s=0, exit_s=0)
+    app.auto.twitch(current)
+    app.detected_next = None
+    app._detect = lambda: app.detected_next
+    await app._category_tick()  # arranque
+    return app
+
+
+async def test_category_applies_detected_game_and_announces_only_live(make_app):
+    app = await category_app(make_app)
+    app.detected_next = Detected("steam:1", "PEAK", 5)
+    await app._category_tick()
+    assert app.twitch.set == ["1"] and app.twitch.chat == []  # offline: sin aviso
+    app.live = True
+    app.detected_next = None
+    await app._category_tick()
+    await app.flush_chat()
+    assert app.twitch.set == ["1", "509658"] and app.twitch.chat == ["🎮 Categoría: Just Chatting"]
+
+
+async def test_category_in_shadow_only_logs_once(make_app):
+    app = await category_app(make_app, shadow=True)
+    app.detected_next = Detected("steam:1", "PEAK", 5)
+    await app._category_tick()
+    await app._category_tick()
+    assert app.twitch.set == []
+    assert [t for _, t in app.alerts.sent].count("[sombra] cambiaría la categoría a PEAK") == 1
+
+
+async def test_unknown_game_changes_nothing_and_is_looked_up_once(make_app):
+    app = await category_app(make_app)
+    app.detected_next = Detected("juego:x", "Juego Raro", 5)
+    await app._category_tick()
+    await app._category_tick()
+    assert app.twitch.set == [] and app.twitch.lookups.count("Juego Raro") == 1
+    assert "error" in app.alerts.levels()
+
+
+async def test_category_lookup_is_cached_in_db(make_app):
+    app = await category_app(make_app)
+    assert await app.resolve_category("peak") == PEAK
+    app._cat_cache.clear()
+    assert await app.resolve_category("PEAK") == PEAK
+    assert app.twitch.lookups.count("peak") == 1
+
+
+async def test_category_commands(make_app):
+    app = await category_app(make_app)
+    mod = msg("!papoi categoria Minecraft", user="m1", login="mod", badges=("moderator",))
+    await app.on_message(mod)
+    assert app.twitch.set == ["2"] and app.auto.locked == JC
+    await app._category_tick()
+    assert app.twitch.set == ["2"]  # bloqueada: no vuelve a Just Chatting
+    await app.on_message(msg("!papoi categoria auto", user="m1", login="mod", badges=("moderator",)))
+    await app._category_tick()
+    assert app.twitch.set == ["2", "509658"]
+    await app.on_message(msg("!papoi categoria", user="m1", login="mod", badges=("moderator",)))
+    await app.flush_chat()
+    assert "automática" in app.twitch.chat[-1] and len(app.twitch.chat[-1]) <= 500
+
+
+async def test_category_command_in_shadow_only_says(make_app):
+    app = await category_app(make_app, shadow=True)
+    await app.on_message(msg("!papoi categoria Minecraft", user="m1", login="mod", badges=("moderator",)))
+    await app.flush_chat()
+    assert app.twitch.set == [] and app.auto.locked is None and "[sombra]" in app.twitch.chat[-1]
+
+
+async def test_manual_change_from_twitch_is_respected(make_app):
+    app = await category_app(make_app)
+    await app.on_channel_update(Category("2", "Minecraft"))
+    await app._category_tick()
+    assert app.twitch.set == [] and app.auto.locked == JC
+
+
+# ---------- título ----------
+
+
+class TitleTwitch(FakeTwitch):
+    def __init__(self):
+        super().__init__()
+        self.titles: list[str] = []
+        self.past = [("Directo de ayer", 2000.0), ("Directo de anteayer", 1000.0)]
+
+    async def set_title(self, title):
+        self.titles.append(title)
+
+    async def past_titles(self, n):
+        return self.past
+
+
+async def title_app(make_app, shadow=False):
+    app = await make_app(shadow=shadow)
+    app.twitch = TitleTwitch()
+    app.channel_ready = True
+    return app
+
+
+def mod(text):
+    return msg(text, user="m1", login="mod", badges=("moderator",))
+
+
+async def say_cmd(app, text):
+    await app.on_message(mod(text))
+    await app.flush_chat()
+    return app.twitch.chat[-1]
+
+
+async def test_manual_title_keeps_text_as_typed(make_app):
+    app = await title_app(make_app)
+    reply = await say_cmd(app, "!papoi titulo Jugando con @amigo   a PEAK")
+    assert app.twitch.titles == ["Jugando con @amigo   a PEAK"] and app.title == "Jugando con @amigo   a PEAK"
+    assert "título cambiado" in reply and app.store.recent_titles(1) == ["Jugando con @amigo   a PEAK"]
+    assert "Jugando con" in await say_cmd(app, "!papoi título")
+
+
+async def test_title_too_long_is_rejected(make_app):
+    app = await title_app(make_app)
+    reply = await say_cmd(app, "!papoi titulo " + "a" * 141)
+    assert app.twitch.titles == [] and "141 caracteres" in reply
+
+
+async def test_generate_then_ok_applies_proposal(make_app):
+    app = await title_app(make_app)
+    app.store.add_title("PEAK con amigos 🧗", now=1)
+    app.game = "PEAK"
+    app.llm.generated = ['"Escalando PEAK sin cuerda 🧗"']
+    reply = await say_cmd(app, "!papoi titulo generar sin cuerda")
+    assert "propuesta: Escalando PEAK sin cuerda 🧗" in reply and app.twitch.titles == []
+    prompt = app.llm.gen_prompts[-1]
+    assert "Juego: PEAK" in prompt and "Idea: sin cuerda" in prompt and "PEAK con amigos 🧗" in prompt
+    await say_cmd(app, "!papoi titulo ok")
+    assert app.twitch.titles == ["Escalando PEAK sin cuerda 🧗"]
+    assert "ninguna propuesta" in await say_cmd(app, "!papoi titulo ok")  # ya se usó
+
+
+async def test_generate_retries_bad_output_and_copies(make_app):
+    app = await title_app(make_app)
+    app.cfg.titulo.ejemplos = ["Título fijo"]
+    app.llm.generated = ["Título fijo", "Uno nuevo"]  # el primero copia un ejemplo
+    assert "propuesta: Uno nuevo" in await say_cmd(app, "!papoi titulo generar")
+    app.llm.generated = ["", "x" * 200]
+    assert "no pude generar" in await say_cmd(app, "!papoi titulo generar")
+
+
+async def test_proposal_expires(make_app):
+    app = await title_app(make_app)
+    await say_cmd(app, "!papoi titulo generar")
+    later(app, 301)
+    assert "ninguna propuesta" in await say_cmd(app, "!papoi titulo ok") and app.twitch.titles == []
+
+
+async def test_title_in_shadow_only_says(make_app):
+    app = await title_app(make_app, shadow=True)
+    assert "[sombra] pondría el título: Hola" in await say_cmd(app, "!papoi titulo Hola")
+    await say_cmd(app, "!papoi titulo generar")
+    assert "[sombra]" in await say_cmd(app, "!papoi titulo ok") and app.twitch.titles == []
+
+
+async def test_title_without_channel_token(make_app):
+    app = await title_app(make_app)
+    app.channel_ready = False
+    assert "auth-canal" in await say_cmd(app, "!papoi titulo Hola") and app.twitch.titles == []
+
+
+async def test_title_history_seeded_from_past_streams_and_poll(make_app):
+    app = await title_app(make_app)
+
+    async def channel_info():
+        return "PEAK", "Título actual"
+
+    app.twitch.channel_info = channel_info
+    task = asyncio.create_task(app._poll_channel_info())
+    for _ in range(50):
+        await asyncio.sleep(0.01)
+        if app.title:
+            break
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    assert app.store.recent_titles(5) == ["Título actual", "Directo de ayer", "Directo de anteayer"]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from collections import Counter, deque
 from collections.abc import Callable
@@ -14,16 +15,20 @@ from pathlib import Path
 import httpx
 
 from .alerts import Alerts
+from . import titles
+from .category import HOLD, AutoCategory, Category
 from .anon import anonymize_example
 from .chatlog import ChatLog
-from .classifier import ChatLine, Classifier, ClassifyInput, LlamaClient, Verdict, fragment_count
+from .classifier import ChatLine, Classifier, ClassifyInput, GenerationTruncated, LlamaClient, Verdict, fragment_count
 from .commands import HELP, parse_command
 from .config import Config
 from .context import ChatContext, ChatMsg, Snapshot
 from .decide import Decision, HeldAction, Kind, decide, decide_held
 from .emotes import Emotes
+from .games import Detected, detect, scan_processes, steam_apps
 from .metrics import Metrics
 from .normalize import normalize
+from .obs import ObsScene
 from .policy import NINGUNA, load_policy
 from .store import FlagRow, Store
 from .twitch_io import TwitchIO
@@ -38,6 +43,11 @@ HELIX_CONCURRENCY = 10  # acciones simultáneas sobre Twitch como mucho (una ole
 EMOTES_REFRESH_S = 1800
 HELD_MAX_AGE_S = 60  # un mensaje retenido no se ve todavía: puede esperar más que uno del chat
 ALLOWED_MEMORY_S = 120  # un mensaje que PapoiBot aprobó en AutoMod vuelve al chat: no se revisa otra vez
+CATEGORY_POLL_S = 60  # lectura de la categoría y de si hay directo (los cambios a mano llegan antes por EventSub)
+CATEGORY_MISS_RETRY_S = 600  # una categoría que Twitch no encontró se vuelve a buscar pasado este tiempo
+TITLE_PROPOSAL_S = 300  # una propuesta de título se puede aplicar con "ok" durante este tiempo
+TITLE_EXAMPLES = 8  # títulos recientes del canal que ve el modelo al generar uno
+TITLE_HISTORY = 20  # títulos que se guardan (y directos pasados con los que se llena la primera vez)
 
 
 def _duration(s: int) -> str:
@@ -87,6 +97,19 @@ class App:
         self._notice_by_user: dict[str, float] = {}
         self._notice_times: deque[float] = deque()
         self._allowed: dict[str, float] = {}  # id o (usuario, texto) aprobado en AutoMod → cuándo
+        # categoría automática
+        self.auto: AutoCategory | None = None
+        self.obs: ObsScene | None = None
+        self.live = False
+        self.detected: Detected | None = None
+        self._cat_wake = asyncio.Event()
+        self._cat_cache: dict[str, Category] = {}
+        self._cat_miss: dict[str, float] = {}
+        self._cat_shown: Category | None = None  # último aviso de sombra o de error, para no repetirlo
+        # token de la cuenta del canal: categoría y título
+        self.channel_ready = False
+        self.channel_error = "falta autorizar la cuenta del canal: ejecuta 'papoibot auth-canal'"
+        self._title_proposal: tuple[str, float] | None = None  # (título, cuándo) a la espera de "ok"
 
     # ---------- ciclo de vida ----------
 
@@ -109,10 +132,13 @@ class App:
                 await self.twitch.listen_automod(self.on_held)
             except Exception as e:  # sin AutoMod el resto sigue funcionando
                 self.alerts.send("error", f"no pude suscribirme a los mensajes retenidos por AutoMod: {e!r}")
+        await self._connect_channel()
         self._chat("PapoiBot activo")
         tasks = [asyncio.create_task(self.worker()) for _ in range(self.cfg.bot.workers)]
         tasks += [asyncio.create_task(self._poll_channel_info()), asyncio.create_task(self._purge_hourly()),
                   asyncio.create_task(self._refresh_emotes())]
+        if self.cfg.categoria.enabled:
+            tasks.append(asyncio.create_task(self._auto_category()))
         try:
             await asyncio.Event().wait()  # hasta Ctrl+C
         finally:
@@ -143,13 +169,255 @@ class App:
         hint = ": ¿está el modelo en la GPU? Revisa logs/llama-server.log" if ms > 400 else ""
         self.alerts.send(level, f"latencia del modelo con contexto lleno: {ms:.0f} ms{hint}")
 
+    async def _connect_channel(self) -> None:
+        """Token de la cuenta del canal (papoibot auth-canal), para cambiar la categoría y el título."""
+        path = self.base / self.cfg.categoria.token_file
+        if not path.exists():
+            return
+        try:
+            await self.twitch.connect_channel(path)
+            self.channel_ready = True
+        except Exception as e:  # sin él, el bot modera igual
+            self.channel_error = str(e)
+            self.alerts.send("error", f"no pude cargar el token de la cuenta del canal: {e}")
+
     async def _poll_channel_info(self) -> None:
+        await self._seed_titles()
         while True:
             try:
-                self.game, self.title = await self.twitch.channel_info()
+                game, title = await self.twitch.channel_info()
+                if title and title != self.title:
+                    self.store.add_title(title, now=self.clock(), keep=TITLE_HISTORY)
+                self.game, self.title = game, title
             except Exception as e:  # no crítico: el contexto de juego es una ayuda
                 log.warning("no se pudo leer la info del canal: %s", e)
             await asyncio.sleep(60)
+
+    async def _seed_titles(self) -> None:
+        """La primera vez, el historial de títulos se llena con los de los directos pasados."""
+        if self.store.recent_titles(1):
+            return
+        try:
+            past = await self.twitch.past_titles(TITLE_HISTORY)
+        except Exception as e:
+            log.warning("no se pudieron leer los títulos de los directos pasados: %r", e)
+            return
+        for title, ts in reversed(past):
+            self.store.add_title(title, now=ts, keep=TITLE_HISTORY)
+
+    # ---------- categoría automática ----------
+
+    async def _auto_category(self) -> None:
+        c = self.cfg.categoria
+        try:
+            if not self.channel_ready:
+                raise RuntimeError(self.channel_error)
+            default = await self.resolve_category(c.default)
+            if default is None:
+                raise RuntimeError(f"no existe la categoría {c.default!r} en Twitch")
+        except Exception as e:
+            self.alerts.send("error", f"categoría automática desactivada: {e}")
+            return
+        self.auto = AutoCategory(default, c.enter_s, c.exit_s)
+        try:
+            await self.twitch.listen_channel_update(self.on_channel_update)
+        except Exception as e:  # sigue valiendo la lectura periódica, solo que más lenta
+            log.warning("sin aviso inmediato de cambios de categoría (channel.update): %r", e)
+        obs_task = None
+        if c.escenas:
+            self.obs = ObsScene(c.obs_url, c.obs_password, self._cat_wake.set, self.alerts.send)
+            obs_task = asyncio.create_task(self.obs.run())
+        self.alerts.send("info", "categoría automática activa" + (" (modo sombra: solo registra)" if self.shadow else ""))
+        last_poll = -1e9
+        try:
+            while True:
+                self._cat_wake.clear()
+                try:
+                    if time.monotonic() - last_poll >= CATEGORY_POLL_S:
+                        last_poll = time.monotonic()
+                        self._channel_seen(await self.twitch.channel_category(), event=False)
+                        self.live = await self.twitch.is_live()
+                    await self._category_tick()
+                except Exception as e:  # Twitch caído un momento: se reintenta en la siguiente vuelta
+                    log.warning("categoría automática: %r", e)
+                try:
+                    await asyncio.wait_for(self._cat_wake.wait(), c.poll_s)
+                except TimeoutError:
+                    pass
+        finally:
+            if obs_task:
+                obs_task.cancel()
+                await asyncio.gather(obs_task, return_exceptions=True)
+
+    def _detect(self) -> Detected | None:
+        c = self.cfg.categoria
+        return detect(scan_processes(), steam_apps(), c.juegos, c.renombrar, c.ignorar, os.getpid())
+
+    def _scene_query(self) -> str | None:
+        scene = self.obs.scene if self.obs else None
+        if scene is None:
+            return None
+        return {k.lower(): v for k, v in self.cfg.categoria.escenas.items()}.get(scene.lower())
+
+    async def _category_tick(self) -> None:
+        self.detected = det = await asyncio.to_thread(self._detect)
+        game = None if det is None else (await self.resolve_category(det.query) or HOLD)
+        scene = None
+        if q := self._scene_query():
+            scene = await self.resolve_category(q)
+        if target := self.auto.observe(game, scene):
+            await self._apply_category(target)
+
+    async def resolve_category(self, query: str) -> Category | None:
+        """Nombre → categoría de Twitch, con caché en memoria y en la base."""
+        key = query.lower()
+        if key in self._cat_cache:
+            return self._cat_cache[key]
+        if row := self.store.category(query):
+            cat = Category(*row)
+        else:
+            if time.monotonic() - self._cat_miss.get(key, -1e9) < CATEGORY_MISS_RETRY_S:
+                return None
+            cat = await self.twitch.find_category(query)
+            if cat is None:
+                self._cat_miss[key] = time.monotonic()
+                self.alerts.send("error", f"no encontré la categoría {query!r} en Twitch: corrígela en "
+                                          "[categoria.renombrar] o [categoria.juegos]. No cambio la categoría")
+                return None
+            self.store.save_category(query, cat.id, cat.name)
+            if cat.name.lower() != key:
+                self.alerts.send("info", f"categoría: {query!r} → {cat.name!r} (búsqueda de Twitch). "
+                                         "Si no es esa, corrígela en [categoria.renombrar]")
+        self._cat_cache[key] = cat
+        return cat
+
+    async def _apply_category(self, target: Category) -> None:
+        if self.shadow:
+            if target != self._cat_shown:
+                self._cat_shown = target
+                self.alerts.send("info", f"[sombra] cambiaría la categoría a {target.name}")
+            return
+        try:
+            await self.twitch.set_category(target.id)
+        except Exception as e:
+            if target != self._cat_shown:
+                self._cat_shown = target
+                self.alerts.send("error", f"no pude cambiar la categoría a {target.name}: {e!r}")
+            return
+        self._cat_shown = None
+        self.auto.applied(target)
+        self.game = target.name
+        self.alerts.send("info", f"categoría cambiada a {target.name}")
+        if self.live and self.cfg.categoria.chat_template:
+            self._chat(self.cfg.categoria.chat_template.format(categoria=target.name))
+
+    async def on_channel_update(self, cat: Category) -> None:
+        self._channel_seen(cat, event=True)
+
+    def _channel_seen(self, cat: Category, *, event: bool) -> None:
+        if self.auto and self.auto.twitch(cat, event=event):
+            self.alerts.send("info", f"categoría cambiada a mano a {cat.name}: no la toco hasta que cambie lo "
+                                     "detectado (!papoi categoria auto para volver)")
+
+    async def category_command(self, args: list[str], say) -> None:
+        if self.auto is None:
+            say("la categoría automática no está activa")
+            return
+        if not args:
+            det = self.detected
+            scene = self.obs.scene if self.obs else None
+            say(f"categoría {'fija a mano' if self.auto.locked else 'automática'} | juego: "
+                f"{det.query if det else 'ninguno'} | escena OBS: {scene or 'sin OBS'} | "
+                f"tocaría: {self.auto.target().name} | en Twitch: {self.auto.current.name if self.auto.current else '?'}")
+            return
+        if len(args) == 1 and args[0].lower() == "auto":
+            self.auto.release()
+            self._cat_wake.set()
+            say("categoría automática otra vez")
+            return
+        query = " ".join(args)
+        cat = await self.resolve_category(query)
+        if cat is None:
+            say(f"no encontré la categoría {query!r} en Twitch")
+            return
+        if self.shadow:
+            say(f"[sombra] pondría la categoría {cat.name}")
+            return
+        try:
+            await self.twitch.set_category(cat.id)
+        except Exception as e:
+            say(f"no pude cambiar la categoría: {e!r}", chat="no pude cambiar la categoría")
+            return
+        self.auto.manual(cat)
+        self.game = cat.name
+        say(f"categoría: {cat.name}. Fija hasta que cambie el juego o la escena (!papoi categoria auto para volver)")
+
+    # ---------- título ----------
+
+    async def title_command(self, msg: ChatMsg, args: list[str], say) -> None:
+        # El título sale del texto tal cual (parse_command quita las @ y junta espacios).
+        parts = (msg.raw or msg.text).strip().split(None, 2)
+        rest = parts[2].strip() if len(parts) == 3 else ""
+        sub = args[0].lower() if args else ""
+        if not args:
+            pending = self._valid_proposal()
+            say(f"título: {self.title or '(sin título)'}" + (f" | propuesta pendiente: {pending}" if pending else ""))
+        elif sub == "generar":
+            idea = rest.split(None, 1)[1] if len(rest.split(None, 1)) == 2 else ""
+            try:
+                title = await self.generate_title(idea)
+            except Exception as e:
+                say(f"no pude generar un título: {e!r}", chat="no pude generar un título, prueba otra vez")
+                return
+            self._title_proposal = (title, self.clock())
+            say(f"propuesta: {title} — !papoi titulo ok para ponerla")
+        elif len(args) == 1 and sub == "ok":
+            pending = self._valid_proposal()
+            if pending is None:
+                say("no hay ninguna propuesta vigente: pide una con !papoi titulo generar")
+            elif await self._apply_title(pending, say):
+                self._title_proposal = None
+        elif len(rest) > titles.MAX_TITLE:
+            say(f"el título tiene {len(rest)} caracteres y Twitch admite {titles.MAX_TITLE}")
+        else:
+            await self._apply_title(rest, say)
+
+    def _valid_proposal(self) -> str | None:
+        p = self._title_proposal
+        return p[0] if p and self.clock() - p[1] <= TITLE_PROPOSAL_S else None
+
+    async def generate_title(self, idea: str = "") -> str:
+        """Un título con el estilo del canal. Ocupa el modelo ~1 s: la moderación espera ese rato."""
+        examples = list(dict.fromkeys([*self.cfg.titulo.ejemplos, *self.store.recent_titles(TITLE_EXAMPLES)]))
+        prompt = await self.llm.apply_template(titles.messages(self.game, idea, examples))
+        seen = {e.lower() for e in examples}
+        for _ in range(2):
+            start = time.monotonic()
+            try:
+                text = await self.llm.generate(prompt)
+            except GenerationTruncated:
+                continue
+            log.info("título generado en %.0f ms", (time.monotonic() - start) * 1000)
+            if (title := titles.clean(text)) and title.lower() not in seen:
+                return title
+        raise RuntimeError("el modelo no dio un título válido")
+
+    async def _apply_title(self, title: str, say) -> bool:
+        if not self.channel_ready:
+            say(self.channel_error)
+            return False
+        if self.shadow:
+            say(f"[sombra] pondría el título: {title}")
+            return False
+        try:
+            await self.twitch.set_title(title)
+        except Exception as e:
+            say(f"no pude cambiar el título: {e!r}", chat="no pude cambiar el título")
+            return False
+        self.title = title
+        self.store.add_title(title, now=self.clock(), keep=TITLE_HISTORY)
+        say(f"título cambiado: {title}")
+        return True
 
     async def _purge_hourly(self) -> None:
         while True:
@@ -609,6 +877,10 @@ class App:
             self.store.trust(user_id, args[0], msg.login, now=self.clock())
             self.trusted.add(user_id)
             say(f"@{args[0]} es de confianza: solo aviso, nunca borro sus mensajes")
+        elif name in ("categoria", "categoría"):
+            await self.category_command(args, say)
+        elif name in ("titulo", "título"):
+            await self.title_command(msg, args, say)
         elif name == "desconfiar" and args:
             user_id = self.store.untrust(args[0])
             if not user_id:

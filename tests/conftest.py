@@ -24,6 +24,8 @@ class FakeLLM:
         self.delay = 0.0
         self.contagious = False
         self.prompts: list[str] = []
+        self.generated: list[str] = []  # respuestas de generate(), en orden
+        self.gen_prompts: list[str] = []
 
     def _id(self, tok: str) -> int:
         return self.vocab.setdefault(tok, len(self.vocab) + 1)
@@ -36,6 +38,12 @@ class FakeLLM:
 
     async def tokenize(self, text: str) -> list[int]:
         return [self._id(text.strip().lower()[:4])]
+
+    async def generate(self, prompt, max_tokens=80, temperature=0.9):
+        if self.fail:
+            raise httpx.ConnectError("caído")
+        self.gen_prompts.append(prompt)
+        return self.generated.pop(0) if self.generated else "Título de prueba"
 
     async def apply_template(self, messages):
         return messages[0]["content"] + "\n<<USUARIO>>\n" + messages[1]["content"]

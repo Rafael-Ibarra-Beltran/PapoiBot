@@ -119,3 +119,12 @@ def test_fixed_window_without_extra():
     ctx = ChatContext(channel_n=3)
     msgs = [ctx.add(m(i, user=f"u{i}", ts=i, text=f"l{i}")) for i in range(6)]
     assert [c.text for c in ctx.snapshot(msgs[5]).channel] == ["l2", "l3", "l4"]
+
+
+def test_title_history_keeps_latest_without_duplicates(tmp_path):
+    s = Store(tmp_path / "t.db")
+    for i in range(25):
+        s.add_title(f"t{i}", now=1000 + i)
+    s.add_title("t5", now=2000)  # repetido: pasa a ser el más reciente
+    assert s.recent_titles(3) == ["t5", "t24", "t23"]
+    assert len(s.recent_titles(100)) == 20

@@ -59,6 +59,11 @@ class LLM(Protocol):
     async def first_token_logprobs(self, prompt: str, n_probs: int) -> tuple[dict[int, float], dict]:
         """Logprobs del primer token y los "timings" del servidor."""
         ...
+    async def generate(self, prompt: str, max_tokens: int = 80, temperature: float = 0.9) -> str: ...
+
+
+class GenerationTruncated(Exception):
+    """El modelo llegó al límite de tokens: el texto está cortado."""
 
 
 class LlamaClient:
@@ -106,6 +111,22 @@ class LlamaClient:
         data = r.json()
         first = data["completion_probabilities"][0]
         return {t["id"]: t["logprob"] for t in first["top_logprobs"]}, data.get("timings", {})
+
+    async def generate(self, prompt: str, max_tokens: int = 80, temperature: float = 0.9) -> str:
+        """Texto libre (p. ej. un título). Ocupa el único slot: la moderación espera mientras tanto.
+
+        Sin stop por salto de línea: los modelos de chat a veces empiezan con uno. Termina en su fin de turno.
+        """
+        r = await self._http.post(
+            "/completion",
+            json={"prompt": prompt, "n_predict": max_tokens, "temperature": temperature},
+            timeout=15,
+        )
+        r.raise_for_status()
+        data = r.json()
+        if data.get("stop_type") == "limit" or data.get("stopped_limit"):
+            raise GenerationTruncated(data.get("content", ""))
+        return data.get("content", "")
 
 
 def _quote(text: str) -> str:

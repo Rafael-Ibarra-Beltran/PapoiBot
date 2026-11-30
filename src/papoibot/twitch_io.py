@@ -14,10 +14,11 @@ from pathlib import Path, PurePath
 from twitchAPI.eventsub.websocket import EventSubWebsocket
 from twitchAPI.helper import first
 from twitchAPI.oauth import UserAuthenticationStorageHelper
-from twitchAPI.object.eventsub import ChannelChatMessageEvent
+from twitchAPI.object.eventsub import ChannelChatMessageEvent, ChannelUpdateEvent
 from twitchAPI.twitch import Twitch
-from twitchAPI.type import AuthScope, AutoModAction
+from twitchAPI.type import AuthScope, AutoModAction, VideoType
 
+from .category import Category
 from .classifier import ChatLine
 from .config import TwitchConfig
 from .context import ChatMsg
@@ -32,6 +33,30 @@ SCOPES = [
     AuthScope.USER_WRITE_CHAT,  # POST /chat/messages: respuestas y avisos en el chat
     AuthScope.MODERATOR_MANAGE_AUTOMOD,  # EventSub automod.message.hold y aprobar/rechazar lo retenido
 ]
+
+# Se piden a la cuenta del CANAL (papoibot auth-canal): solo para cambiar la categoría.
+CHANNEL_SCOPES = [AuthScope.CHANNEL_MANAGE_BROADCAST]  # PATCH /channels: categoría y título
+
+
+async def _no_browser(twitch, scopes):
+    raise RuntimeError("falta autorizar la cuenta del canal o su token caducó: ejecuta 'papoibot auth-canal'")
+
+
+async def authorize_channel(cfg: TwitchConfig, token_path: Path) -> str:
+    """papoibot auth-canal: abre el navegador para la cuenta del canal y guarda su token aparte."""
+    twitch = await Twitch(cfg.client_id, cfg.client_secret)
+    try:
+        await UserAuthenticationStorageHelper(twitch, CHANNEL_SCOPES, storage_path=PurePath(token_path)).bind()
+        me = await first(twitch.get_users())
+        if me is None or me.login.lower() != cfg.channel.lower():
+            Path(token_path).unlink(missing_ok=True)
+            raise SystemExit(
+                f"autorizaste con {me.login if me else '?'}, no con el canal {cfg.channel}. Cierra sesión en "
+                "Twitch en el navegador (o usa otro perfil) y vuelve a ejecutar 'papoibot auth-canal'."
+            )
+        return me.login
+    finally:
+        await twitch.close()
 
 
 def text_without_emotes(message) -> str:
@@ -126,6 +151,7 @@ class TwitchIO:
         self.cfg = cfg
         self.token_path = PurePath(base_dir / cfg.token_file)
         self.twitch: Twitch | None = None
+        self.channel_twitch: Twitch | None = None  # cuenta del canal, solo para cambiar la categoría
         self.eventsub: EventSubWebsocket | None = None
         self.bot_id = ""
         self.bot_login = ""
@@ -198,8 +224,70 @@ class TwitchIO:
         info = await self.twitch.get_channel_information(self.broadcaster_id)
         return (info[0].game_name, info[0].title) if info else ("", "")
 
+    # ---------- categoría ----------
+
+    async def connect_channel(self, token_path: Path) -> None:
+        """Carga el token de la cuenta del canal. Nunca abre el navegador: si falta o no sirve, lanza error."""
+        if not Path(token_path).exists():
+            await _no_browser(None, None)
+        twitch = await Twitch(self.cfg.client_id, self.cfg.client_secret)
+        try:
+            await UserAuthenticationStorageHelper(twitch, CHANNEL_SCOPES, storage_path=PurePath(token_path),
+                                                  auth_generator_func=_no_browser).bind()
+            me = await first(twitch.get_users())
+            if me is None or me.id != self.broadcaster_id:
+                raise RuntimeError(f"{Path(token_path).name} es de {me.login if me else '?'}, no del canal "
+                                   f"{self.cfg.channel}: bórralo y ejecuta 'papoibot auth-canal'")
+        except BaseException:
+            await twitch.close()
+            raise
+        self.channel_twitch = twitch
+
+    async def set_category(self, game_id: str) -> None:
+        if not await self.channel_twitch.modify_channel_information(self.broadcaster_id, game_id=game_id):
+            raise RuntimeError("Twitch no aceptó el cambio de categoría")
+
+    async def set_title(self, title: str) -> None:
+        if not await self.channel_twitch.modify_channel_information(self.broadcaster_id, title=title):
+            raise RuntimeError("Twitch no aceptó el cambio de título")
+
+    async def past_titles(self, n: int) -> list[tuple[str, float]]:
+        """Títulos de los directos pasados (VODs), del más reciente al más antiguo, con su fecha."""
+        out: list[tuple[str, float]] = []
+        async for v in self.twitch.get_videos(user_id=self.broadcaster_id, video_type=VideoType.ARCHIVE, first=n):
+            if v.title:
+                out.append((v.title, v.created_at.timestamp()))
+            if len(out) >= n:
+                break
+        return out
+
+    async def find_category(self, name: str) -> Category | None:
+        """Categoría de Twitch con ese nombre exacto o, si no hay, la primera de la búsqueda."""
+        game = await first(self.twitch.get_games(names=[name]))
+        if game is None:
+            game = await first(self.twitch.search_categories(name, first=1))
+        return Category(game.id, game.name) if game else None
+
+    async def channel_category(self) -> Category:
+        info = await self.twitch.get_channel_information(self.broadcaster_id)
+        return Category(info[0].game_id, info[0].game_name) if info else Category("", "")
+
+    async def is_live(self) -> bool:
+        return await first(self.twitch.get_streams(user_id=[self.broadcaster_id])) is not None
+
+    async def listen_channel_update(self, on_update: Callable[[Category], Awaitable[None]]) -> None:
+        """channel.update v2 (no requiere permisos): aviso al momento de los cambios de categoría a mano."""
+        main_loop = asyncio.get_running_loop()
+
+        async def handler(event: ChannelUpdateEvent) -> None:  # hilo de EventSub
+            submit(on_update(Category(event.event.category_id, event.event.category_name)), main_loop)
+
+        await self.eventsub.listen_channel_update_v2(self.broadcaster_id, handler)
+
     async def close(self) -> None:
         if self.eventsub:
             await self.eventsub.stop()
         if self.twitch:
             await self.twitch.close()
+        if self.channel_twitch:
+            await self.channel_twitch.close()

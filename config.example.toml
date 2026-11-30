@@ -28,3 +28,31 @@ discord_webhook = ""          # opcional: URL de webhook de un canal privado de 
 chat = true                   # el bot escribe en el chat (respuestas a !papoi, avisos de borrado, arranque y caídas)
 chat_log_dir = "logs/chat"    # registro de todo el chat, un .jsonl por día (se borra a los retention_days)
 automod = true                # revisar los mensajes que retiene AutoMod (permiso moderator:manage:automod)
+
+[categoria]
+# Cambia la categoría del stream según el juego abierto en este PC y la escena de OBS.
+# Antes, una vez: uv run papoibot auth-canal  (inicia sesión con la cuenta del CANAL, no la del bot).
+enabled = false
+default = "Just Chatting"     # sin juego abierto ni escena de la lista
+poll_s = 20                   # cada cuánto se miran los procesos
+enter_s = 40                  # un juego cuenta tras estar abierto este tiempo seguido
+exit_s = 120                  # al cerrarlo, espera esto antes de volver a la categoría por defecto
+chat_template = "🎮 Categoría: {categoria}"   # aviso en el chat, solo en directo ("" = sin aviso)
+ignorar = []                  # AppIDs de Steam o texto de procesos que no son juegos, p. ej. ["431960"]
+obs_url = "ws://127.0.0.1:4455"  # contraseña en .env: OBS_WEBSOCKET_PASSWORD=...
+
+# Juegos sin Steam: texto que aparece en la línea de comandos del proceso → categoría de Twitch.
+[categoria.juegos]
+# ".minecraft" = "Minecraft"
+
+# Juegos de Steam cuyo nombre no coincide con la categoría de Twitch.
+[categoria.renombrar]
+# "Final Fantasy IV (3D Remake)" = "Final Fantasy IV"
+
+# Escenas de OBS que fijan la categoría y mandan sobre el juego abierto. Sin escenas, OBS no se usa.
+[categoria.escenas]
+# "Charlando" = "Just Chatting"
+
+[titulo]
+# !papoi titulo generar: el modelo imita estos títulos además de los 8 últimos del canal (se guardan solos).
+ejemplos = []

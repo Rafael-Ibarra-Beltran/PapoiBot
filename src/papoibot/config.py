@@ -41,23 +41,50 @@ class BotConfig(BaseModel):
     automod: bool = True  # revisar los mensajes que AutoMod retiene (requiere el permiso moderator:manage:automod)
 
 
+class CategoryConfig(BaseModel):
+    """Categoría automática según el juego abierto y la escena de OBS. Requiere `papoibot auth-canal`."""
+
+    enabled: bool = False
+    token_file: str = ".tokens-canal.json"  # token de la cuenta del canal (categoría y título)
+    default: str = "Just Chatting"  # sin juego abierto ni escena de la lista
+    poll_s: float = 20  # cada cuánto se miran los procesos
+    enter_s: float = 40  # un juego cuenta tras estar abierto este tiempo seguido
+    exit_s: float = 120  # al cerrar el juego, espera antes de volver a la categoría por defecto
+    chat_template: str = "🎮 Categoría: {categoria}"  # aviso en el chat (solo en directo); "" = sin aviso
+    juegos: dict[str, str] = {}  # texto en la línea de comandos del proceso → categoría de Twitch
+    renombrar: dict[str, str] = {}  # nombre en Steam → categoría de Twitch, cuando no coinciden
+    escenas: dict[str, str] = {}  # escena de OBS → categoría (manda sobre los procesos)
+    ignorar: list[str] = []  # AppIDs de Steam o texto de procesos que no son juegos
+    obs_url: str = "ws://127.0.0.1:4455"
+    obs_password: str = ""  # mejor en .env: OBS_WEBSOCKET_PASSWORD=...
+
+
+class TitleConfig(BaseModel):
+    """!papoi titulo generar: el modelo imita estos títulos además de los últimos que tuvo el canal."""
+
+    ejemplos: list[str] = []
+
+
 class Config(BaseModel):
     twitch: TwitchConfig
     llm: LLMConfig = LLMConfig()
     bot: BotConfig = BotConfig()
+    categoria: CategoryConfig = CategoryConfig()
+    titulo: TitleConfig = TitleConfig()
 
 
 SECRET_VAR = "TWITCH_CLIENT_SECRET"
+OBS_VAR = "OBS_WEBSOCKET_PASSWORD"
 
 
-def _read_secret(env_file: Path) -> str:
+def _read_secret(env_file: Path, var: str = SECRET_VAR) -> str:
     """El secreto sale del entorno o de un .env junto a config.toml (KEY=valor por línea)."""
-    if os.environ.get(SECRET_VAR):
-        return os.environ[SECRET_VAR]
+    if os.environ.get(var):
+        return os.environ[var]
     if env_file.exists():
         for line in env_file.read_text(encoding="utf-8").splitlines():
             key, sep, value = line.partition("=")
-            if sep and key.strip() == SECRET_VAR:
+            if sep and key.strip() == var:
                 return value.strip().strip("\"'")
     return ""
 
@@ -68,4 +95,6 @@ def load_config(path: str | Path) -> Config:
         data = tomllib.load(f)
     if secret := _read_secret(path.parent / ".env"):
         data.setdefault("twitch", {})["client_secret"] = secret
+    if obs := _read_secret(path.parent / ".env", OBS_VAR):
+        data.setdefault("categoria", {})["obs_password"] = obs
     return Config.model_validate(data)
