@@ -102,16 +102,16 @@ def test_chatlog_never_raises(tmp_path):
 # ---------- anonimizado ----------
 
 def test_anonymize_example():
-    ex = {"autor": "NochiPapoi", "texto": "@lazarydev eres un crack, y tú @Kevin_MC no, kevin_mc", "categoria": "ninguna",
-          "contexto": [["kevin_mc", "hola nochipapoi"], ["luna", "hola"]], "previos": ["sinsonyaPOTTY"],
-          "responde_a": ["luna", "qué tal @nochipapoi"]}
-    out = anonymize_example(ex, streamer="lazarydev")
+    ex = {"autor": "PepeGamer", "texto": "@canal_demo eres un crack, y tú @Kevin_MC no, kevin_mc", "categoria": "ninguna",
+          "contexto": [["kevin_mc", "hola pepegamer"], ["luna", "hola"]], "previos": ["sinsonyaPOTTY"],
+          "responde_a": ["luna", "qué tal @pepegamer"]}
+    out = anonymize_example(ex, streamer="canal_demo")
     assert out["autor"] == "viewer1"
     assert out["texto"] == "@streamer eres un crack, y tú @viewer2 no, viewer2"
     assert out["contexto"] == [["viewer2", "hola viewer1"], ["viewer3", "hola"]]
     assert out["responde_a"] == ["viewer3", "qué tal @viewer1"]
     blob = json.dumps(out).lower()
-    assert "nochipapoi" not in blob and "kevin" not in blob and "lazarydev" not in blob
+    assert "pepegamer" not in blob and "kevin" not in blob and "canal_demo" not in blob
 
 
 def test_p95_with_few_samples_is_not_the_minimum():

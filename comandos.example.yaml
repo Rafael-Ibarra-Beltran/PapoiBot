@@ -1,0 +1,40 @@
+# Copia este archivo a comandos.yaml y rellénalo. comandos.yaml no se sube a git.
+#
+# Comandos de texto para todo el chat. Recarga sin reiniciar: !papoi reload
+#
+# Variables en las respuestas:
+#   {user}    quien usa el comando
+#   {touser}  lo primero que escribe después del comando (sin @), o quien lo usa
+#   {args}    todo lo que escribe después del comando
+#   {game}    categoría actual del stream
+#   {title}   título actual del stream
+#
+# Por comando: respuesta (obligatoria), alias, solo_mods (true: solo mods y broadcaster) y cooldown_s
+# (segundos; sin él, el de [comandos] en config.toml).
+# Integrados, no se pueden redefinir: !comandos, !followage/!follow, !uptime, !title/!titulo,
+# !category/!categoria/!game/!juego, !nickname/!nick y !so (solo mods).
+# Los mods también crean comandos desde el chat: !papoi cmd add !nombre texto (mandan sobre los de aquí).
+
+comandos:
+  discord:
+    respuesta: "Únete al Discord: https://discord.gg/tu-invitacion"
+  redes:
+    respuesta: "YouTube: https://youtube.com/@tu_canal | X: https://x.com/tu_usuario | Discord: https://discord.gg/tu-invitacion"
+    alias: [socials]
+  lurk:
+    respuesta: "{user} se va al modo lurk. ¡Gracias por quedarte! 👀"
+  abrazo:
+    respuesta: "{user} le da un abrazo a {touser} 🤗"
+    cooldown_s: 30
+  # reglas:
+  #   respuesta: "Respeta a todos y no hagas spam"
+  #   solo_mods: true
+
+# !nickname: el nick del juego que está puesto de categoría; !nickname mc: el de ese juego.
+nicknames:
+  - juego: Minecraft          # nombre de la categoría en Twitch
+    alias: [mc]
+    nick: TuNick
+  - juego: VALORANT
+    alias: [valo, valorant]
+    nick: TuNick#TAG

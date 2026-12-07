@@ -92,6 +92,11 @@ def test_migrates_existing_v0_database_with_data(tmp_path):
     assert s.last_incident("u").rows[0].message_id == "a"  # strike_id rellenado desde strikes.flagged_id
     s.trust("u2", "amigo", "mod")
     assert s.trusted_ids() == {"u2"}
+    s.set_command("Hola", "hola {user}", "mod")
+    assert s.custom_commands() == {"hola": "hola {user}"} and s.delete_command("HOLA") and not s.delete_command("x")
+    s.mark_follow_thanked("u3", "ana")
+    s.mark_follow_thanked("u3", "ana")
+    assert s.follow_thanked("u3") and not s.follow_thanked("u4")
     s.close()
     assert Store(path).version == len(MIGRATIONS)  # abrir otra vez no repite migraciones
 

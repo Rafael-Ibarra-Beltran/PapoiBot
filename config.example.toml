@@ -56,3 +56,29 @@ obs_url = "ws://127.0.0.1:4455"  # contraseña en .env: OBS_WEBSOCKET_PASSWORD=.
 [titulo]
 # !papoi titulo generar: el modelo imita estos títulos además de los 8 últimos del canal (se guardan solos).
 ejemplos = []
+
+[eventos]
+# Agradecimientos en el chat, con la cuenta del bot. Una plantilla vacía ("") desactiva ese evento.
+# Permisos del bot: moderator:read:followers (follows y !followage) y moderator:manage:shoutouts (shoutouts).
+enabled = true
+solo_en_directo = true        # fuera de directo no se agradece nada
+follow = "¡Gracias por el follow, {users}! 💜"
+follow_ventana_s = 15         # los follows de esta ventana van en un solo mensaje
+follow_max_nombres = 5        # con más: "A, B, C, D, E y 3 más"
+follow_oleada = 10            # más follows en una ventana: no se agradecen y se avisa a los mods (follow-bots)
+raid = "¡{user} llegó con una raid de {viewers}! Bienvenidos 🎉 Síganle en twitch.tv/{login}"
+raid_shoutout = true          # además, shoutout oficial de Twitch (solo en directo; 1 cada 2 min, 1 por canal y hora)
+sub = "¡Gracias por la sub, {user}! 💜"
+resub = "¡Gracias por los {months} meses de sub, {user}! 💜"
+regalo = "¡Gracias {user} por regalarle una sub a {recipient}! 🎁"
+regalo_masivo = "¡Gracias {user} por regalar {subs}! 🎁"   # {subs} = "1 sub" / "5 subs"; {count} = 5
+bits = "¡Gracias por los {bits} bits, {user}! 💎"
+bits_minimo = 1
+nombres_prohibidos = []       # trozos de nombre que el bot nunca repite en el chat (sin acentos ni leet)
+
+[comandos]
+# Comandos para todo el chat: los integrados (!followage, !uptime, !title, !category, !nickname, !so),
+# los de este archivo (copia comandos.example.yaml a comandos.yaml) y los creados con !papoi cmd.
+archivo = "comandos.yaml"
+cooldown_s = 10               # un comando no se repite antes de esto (los mods no esperan)
+so = "¡Vayan a seguir a {user}! twitch.tv/{login} — la última vez estaba con {game} 💜"

@@ -14,7 +14,12 @@ from pathlib import Path, PurePath
 from twitchAPI.eventsub.websocket import EventSubWebsocket
 from twitchAPI.helper import first
 from twitchAPI.oauth import UserAuthenticationStorageHelper
-from twitchAPI.object.eventsub import ChannelChatMessageEvent, ChannelUpdateEvent
+from twitchAPI.object.eventsub import (
+    ChannelChatMessageEvent,
+    ChannelChatNotificationEvent,
+    ChannelFollowEvent,
+    ChannelUpdateEvent,
+)
 from twitchAPI.twitch import Twitch
 from twitchAPI.type import AuthScope, AutoModAction, VideoType
 
@@ -22,6 +27,7 @@ from .category import Category
 from .classifier import ChatLine
 from .config import TwitchConfig
 from .context import ChatMsg
+from .events import ChatEvent
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +38,8 @@ SCOPES = [
     AuthScope.MODERATOR_MANAGE_BANNED_USERS,  # timeouts y quitar timeouts
     AuthScope.USER_WRITE_CHAT,  # POST /chat/messages: respuestas y avisos en el chat
     AuthScope.MODERATOR_MANAGE_AUTOMOD,  # EventSub automod.message.hold y aprobar/rechazar lo retenido
+    AuthScope.MODERATOR_READ_FOLLOWERS,  # EventSub channel.follow y !followage
+    AuthScope.MODERATOR_MANAGE_SHOUTOUTS,  # shoutout al recibir una raid y !so
 ]
 
 # Se piden a la cuenta del CANAL (papoibot auth-canal): solo para cambiar la categoría.
@@ -92,7 +100,32 @@ def to_chat_msg(event: ChannelChatMessageEvent) -> ChatMsg:
         raw=e.message.text,
         sent_at=sent_at(event),
         recv_wall=time.time(),
+        bits=e.cheer.bits if e.cheer else 0,
     )
+
+
+def to_chat_event(event: ChannelChatNotificationEvent) -> ChatEvent | None:
+    """Aviso de channel.chat.notification → ChatEvent, o None si no se agradece.
+
+    Los avisos de otros canales en un chat compartido llegan como shared_chat_*: se ignoran.
+    De un regalo masivo llegan un community_sub_gift y un sub_gift por cada sub: solo cuenta el primero.
+    """
+    e = event.event
+    user = "Anónimo" if e.chatter_is_anonymous else e.chatter_user_name
+    who = {"user": user, "user_id": e.chatter_user_id, "login": e.chatter_user_login}
+    t = e.notice_type
+    if t in ("sub", "prime_paid_upgrade", "gift_paid_upgrade"):
+        return ChatEvent("sub", **who)
+    if t == "resub" and e.resub:
+        return ChatEvent("resub", months=e.resub.cumulative_months, **who)
+    if t == "sub_gift" and e.sub_gift and not e.sub_gift.community_gift_id:
+        return ChatEvent("regalo", recipient=e.sub_gift.recipient_user_name, **who)
+    if t == "community_sub_gift" and e.community_sub_gift:
+        return ChatEvent("regalo_masivo", count=e.community_sub_gift.total, **who)
+    if t == "raid" and e.raid:
+        r = e.raid
+        return ChatEvent("raid", user=r.user_name, user_id=r.user_id, login=r.user_login, viewers=r.viewer_count)
+    return None
 
 
 def _iso(s: str | None) -> float | None:
@@ -156,6 +189,7 @@ class TwitchIO:
         self.bot_id = ""
         self.bot_login = ""
         self.broadcaster_id = ""
+        self.channel_name = cfg.channel  # nombre del canal para mostrar (con mayúsculas)
 
     async def connect(self, on_message: Callable[[ChatMsg], Awaitable[None]]) -> None:
         self.twitch = await Twitch(self.cfg.client_id, self.cfg.client_secret)
@@ -171,6 +205,7 @@ class TwitchIO:
                 "y vuelve a arrancar autorizando con la cuenta del bot."
             )
         self.bot_id, self.bot_login, self.broadcaster_id = bot.id, bot.login, channel.id
+        self.channel_name = channel.display_name or channel.login
 
         main_loop = asyncio.get_running_loop()
 
@@ -196,6 +231,26 @@ class TwitchIO:
 
         cond = {"broadcaster_user_id": self.broadcaster_id, "moderator_user_id": self.bot_id}
         await self.eventsub._subscribe("automod.message.hold", "2", cond, handler, _raw_event)
+
+    async def listen_notifications(self, on_event: Callable[[ChatEvent], Awaitable[None]]) -> None:
+        """channel.chat.notification (user:read:chat, como el chat): subs, regalos y raids con el token del bot."""
+        main_loop = asyncio.get_running_loop()
+
+        async def notice(event: ChannelChatNotificationEvent) -> None:  # hilo de EventSub
+            if (ev := to_chat_event(event)) is not None:
+                submit(on_event(ev), main_loop)
+
+        await self.eventsub.listen_channel_chat_notification(self.broadcaster_id, self.bot_id, notice)
+
+    async def listen_follows(self, on_follow: Callable[[str, str, str], Awaitable[None]]) -> None:
+        """channel.follow v2 (moderator:read:followers; el bot tiene que ser mod del canal)."""
+        main_loop = asyncio.get_running_loop()
+
+        async def follow(event: ChannelFollowEvent) -> None:  # hilo de EventSub
+            e = event.event
+            submit(on_follow(e.user_id, e.user_login, e.user_name), main_loop)
+
+        await self.eventsub.listen_channel_follow_v2(self.broadcaster_id, self.bot_id, follow)
 
     async def resolve_held(self, message_id: str, *, allow: bool) -> None:
         action = AutoModAction.ALLOW if allow else AutoModAction.DENY
@@ -223,6 +278,24 @@ class TwitchIO:
     async def channel_info(self) -> tuple[str, str]:
         info = await self.twitch.get_channel_information(self.broadcaster_id)
         return (info[0].game_name, info[0].title) if info else ("", "")
+
+    async def channel_info_of(self, user_id: str) -> tuple[str, str]:
+        """(nombre para mostrar, última categoría) de otro canal, para !so."""
+        info = await self.twitch.get_channel_information(user_id)
+        return (info[0].broadcaster_name, info[0].game_name) if info else ("", "")
+
+    async def follow_since(self, user_id: str) -> datetime | None:
+        """Desde cuándo sigue ese usuario al canal (None si no lo sigue)."""
+        r = await self.twitch.get_channel_followers(self.broadcaster_id, user_id=user_id)
+        return r.data[0].followed_at if r.data else None
+
+    async def stream_started(self) -> datetime | None:
+        """Inicio del directo en curso (None si no hay directo)."""
+        stream = await first(self.twitch.get_streams(user_id=[self.broadcaster_id]))
+        return stream.started_at if stream else None
+
+    async def shoutout(self, to_id: str) -> None:
+        await self.twitch.send_a_shoutout(self.broadcaster_id, to_id, self.bot_id)
 
     # ---------- categoría ----------
 

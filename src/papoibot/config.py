@@ -65,12 +65,42 @@ class TitleConfig(BaseModel):
     ejemplos: list[str] = []
 
 
+class EventsConfig(BaseModel):
+    """Agradecimientos en el chat. Una plantilla vacía desactiva ese evento."""
+
+    enabled: bool = True
+    solo_en_directo: bool = True  # fuera de directo no se agradece nada
+    follow: str = "¡Gracias por el follow, {users}! 💜"
+    follow_ventana_s: float = 15  # los follows de esta ventana se agradecen en un solo mensaje
+    follow_max_nombres: int = 5  # más nombres que estos: "A, B, C, D, E y 3 más"
+    follow_oleada: int = 10  # más follows que estos en una ventana: no se agradecen y se avisa a los mods
+    raid: str = "¡{user} llegó con una raid de {viewers}! Bienvenidos 🎉 Síganle en twitch.tv/{login}"
+    raid_shoutout: bool = True  # además, shoutout oficial de Twitch al canal que hizo la raid
+    sub: str = "¡Gracias por la sub, {user}! 💜"
+    resub: str = "¡Gracias por los {months} meses de sub, {user}! 💜"
+    regalo: str = "¡Gracias {user} por regalarle una sub a {recipient}! 🎁"
+    regalo_masivo: str = "¡Gracias {user} por regalar {subs}! 🎁"
+    bits: str = "¡Gracias por los {bits} bits, {user}! 💎"
+    bits_minimo: int = 1
+    nombres_prohibidos: list[str] = []  # nombres que contengan esto no se repiten en el chat
+
+
+class CommandsConfig(BaseModel):
+    """Comandos públicos (!discord, !followage...): los de este archivo más los creados con !papoi cmd."""
+
+    archivo: str = "comandos.yaml"
+    cooldown_s: float = 10  # un comando no se repite antes de esto (los mods no tienen espera)
+    so: str = "¡Vayan a seguir a {user}! twitch.tv/{login} — la última vez estaba con {game} 💜"
+
+
 class Config(BaseModel):
     twitch: TwitchConfig
     llm: LLMConfig = LLMConfig()
     bot: BotConfig = BotConfig()
     categoria: CategoryConfig = CategoryConfig()
     titulo: TitleConfig = TitleConfig()
+    eventos: EventsConfig = EventsConfig()
+    comandos: CommandsConfig = CommandsConfig()
 
 
 SECRET_VAR = "TWITCH_CLIENT_SECRET"

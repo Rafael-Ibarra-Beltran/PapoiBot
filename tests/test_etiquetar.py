@@ -9,8 +9,8 @@ spec.loader.exec_module(etiquetar)
 
 
 def verdict(i, accion, conf, texto="hola"):
-    return {"t": "veredicto", "id": f"id{i:08d}", "login": "nochipapoi", "texto": texto, "categoria": "insulto",
-            "conf": conf, "accion": accion, "sombra": True, "contexto": [["lazarydev", "hola @nochipapoi"]],
+    return {"t": "veredicto", "id": f"id{i:08d}", "login": "pepegamer", "texto": texto, "categoria": "insulto",
+            "conf": conf, "accion": accion, "sombra": True, "contexto": [["canal_demo", "hola @pepegamer"]],
             "previos": [], "responde_a": None, "juego": "Minecraft"}
 
 
@@ -23,7 +23,7 @@ def test_queue_puts_flagged_first_and_skips_labeled():
 
 
 def test_example_is_anonymized_and_traceable(tmp_path):
-    ex = etiquetar.to_example(verdict(1, "borrar", 0.9, "eres un idiota @lazarydev"), "insulto", "lazarydev")
+    ex = etiquetar.to_example(verdict(1, "borrar", 0.9, "eres un idiota @canal_demo"), "insulto", "canal_demo")
     assert ex["autor"] == "viewer1" and ex["texto"] == "eres un idiota @streamer"
     assert ex["contexto"] == [["streamer", "hola @viewer1"]] and ex["fuente"] == "id00000001"
     f = tmp_path / "d.jsonl"

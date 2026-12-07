@@ -1,6 +1,7 @@
 import asyncio
 import json
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from papoibot.config import BotConfig, Config, TwitchConfig
 from papoibot.context import ChatMsg
 from papoibot.decide import Kind
 from papoibot.emotes import Emotes
+from papoibot.events import ChatEvent
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -29,6 +31,25 @@ class FakeTwitch:
         self.users = {"amigo": "u9", "troll": "u1"}
         self.fail_delete = False
         self.fail_held = False
+        self.channel_name = "Canal"
+        self.follows: dict[str, datetime] = {}  # user_id → desde cuándo sigue al canal
+        self.started: datetime | None = None  # inicio del directo
+        self.shoutouts: list[str] = []
+
+    async def is_live(self):
+        return self.started is not None
+
+    async def follow_since(self, user_id):
+        return self.follows.get(user_id)
+
+    async def stream_started(self):
+        return self.started
+
+    async def shoutout(self, to_id):
+        self.shoutouts.append(to_id)
+
+    async def channel_info_of(self, user_id):
+        return ("Amigo", "Minecraft")
 
     async def user_id(self, login):
         return self.users.get(login.lower())
@@ -604,6 +625,12 @@ async def test_run_starts_everything_and_shuts_down(make_app):
     async def listen_automod(on_held):
         events.append("automod")
 
+    async def listen_notifications(on_event):
+        events.append("avisos")
+
+    async def listen_follows(on_follow):
+        events.append("follows")
+
     async def channel_info():
         return "Minecraft", "título"
 
@@ -611,6 +638,7 @@ async def test_run_starts_everything_and_shuts_down(make_app):
         events.append("close")
 
     app.twitch.connect, app.twitch.listen_automod = connect, listen_automod
+    app.twitch.listen_notifications, app.twitch.listen_follows = listen_notifications, listen_follows
     app.twitch.channel_info, app.twitch.close = channel_info, close
     app.emotes = Emotes(http=httpx.AsyncClient(transport=httpx.MockTransport(
         lambda r: httpx.Response(200, json={"emotes": [{"name": "catJAM"}]}) if "emote-sets" in str(r.url) else httpx.Response(404))))
@@ -623,7 +651,7 @@ async def test_run_starts_everything_and_shuts_down(make_app):
     await asyncio.wait_for(app.idle(), 5)
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
-    assert events == ["connect", "automod", "close"]
+    assert events == ["connect", "automod", "avisos", "follows", "close"]
     assert app.twitch.chat[0] == "PapoiBot activo" and len(app.twitch.deleted) == 1
     assert "Juego actual: Minecraft" in app.llm.prompts[-1] and "catJAM" not in app.llm.prompts[-1].split("<<USUARIO>>")[1]
 
@@ -675,13 +703,13 @@ async def test_category_applies_detected_game_and_announces_only_live(make_app):
     assert app.twitch.set == ["1", "509658"] and app.twitch.chat == ["🎮 Categoría: Just Chatting"]
 
 
-async def test_category_in_shadow_only_logs_once(make_app):
+async def test_category_changes_even_in_shadow(make_app):
+    # El modo sombra solo frena la moderación: la categoría cambia igual.
     app = await category_app(make_app, shadow=True)
     app.detected_next = Detected("steam:1", "PEAK", 5)
     await app._category_tick()
-    await app._category_tick()
-    assert app.twitch.set == []
-    assert [t for _, t in app.alerts.sent].count("[sombra] cambiaría la categoría a PEAK") == 1
+    assert app.twitch.set == ["1"]
+    assert not any("[sombra]" in t for _, t in app.alerts.sent)
 
 
 async def test_unknown_game_changes_nothing_and_is_looked_up_once(make_app):
@@ -716,11 +744,11 @@ async def test_category_commands(make_app):
     assert "automática" in app.twitch.chat[-1] and len(app.twitch.chat[-1]) <= 500
 
 
-async def test_category_command_in_shadow_only_says(make_app):
+async def test_category_command_works_in_shadow(make_app):
     app = await category_app(make_app, shadow=True)
     await app.on_message(msg("!papoi categoria Minecraft", user="m1", login="mod", badges=("moderator",)))
     await app.flush_chat()
-    assert app.twitch.set == [] and app.auto.locked is None and "[sombra]" in app.twitch.chat[-1]
+    assert len(app.twitch.set) == 1 and app.auto.locked is not None and "[sombra]" not in app.twitch.chat[-1]
 
 
 async def test_manual_change_from_twitch_is_respected(make_app):
@@ -807,11 +835,12 @@ async def test_proposal_expires(make_app):
     assert "ninguna propuesta" in await say_cmd(app, "!papoi titulo ok") and app.twitch.titles == []
 
 
-async def test_title_in_shadow_only_says(make_app):
+async def test_title_works_in_shadow(make_app):
     app = await title_app(make_app, shadow=True)
-    assert "[sombra] pondría el título: Hola" in await say_cmd(app, "!papoi titulo Hola")
+    assert "título cambiado: Hola" in await say_cmd(app, "!papoi titulo Hola")
     await say_cmd(app, "!papoi titulo generar")
-    assert "[sombra]" in await say_cmd(app, "!papoi titulo ok") and app.twitch.titles == []
+    await say_cmd(app, "!papoi titulo ok")
+    assert len(app.twitch.titles) == 2 and app.twitch.titles[0] == "Hola"
 
 
 async def test_title_without_channel_token(make_app):
@@ -835,3 +864,178 @@ async def test_title_history_seeded_from_past_streams_and_poll(make_app):
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
     assert app.store.recent_titles(5) == ["Título actual", "Directo de ayer", "Directo de anteayer"]
+
+
+# ---------- comandos públicos y agradecimientos ----------
+
+
+async def settle(app):
+    """Espera a los comandos públicos (van en segundo plano) y a lo que escriben en el chat."""
+    for _ in range(10):
+        await asyncio.sleep(0)
+        if not app._bg_tasks:
+            break
+        await asyncio.gather(*list(app._bg_tasks), return_exceptions=True)
+    await app.flush_chat()
+
+
+async def public(app, text, reset=True, **kw):
+    """Un espectador escribe text (pasa por la moderación); devuelve lo que contestó el bot.
+    reset: sin la espera entre usos."""
+    if reset:
+        app.cooldowns = type(app.cooldowns)()
+    before = len(app.twitch.chat)
+    await send(app, msg(text, user=kw.pop("user", "u9"), login=kw.pop("login", "amigo"), **kw))
+    await settle(app)
+    return app.twitch.chat[before:]
+
+
+def ago(app, seconds):
+    return datetime.fromtimestamp(app.clock() - seconds, UTC)
+
+
+async def test_uptime_and_followage(make_app):
+    app = await make_app()
+    assert await public(app, "!uptime") == ["Canal no está en directo"]
+    app.twitch.started = ago(app, 2 * 3600 + 13 * 60)
+    assert await public(app, "!uptime") == ["Canal lleva 2 h 13 min en directo"]
+    app.twitch.follows["u9"] = ago(app, 65 * 86400)
+    reply = await public(app, "!followage")
+    assert reply[0].startswith("amigo sigue a Canal desde hace 2 meses y 5 días (")
+    assert await public(app, "!follow @troll") == ["troll no sigue a Canal"]
+    assert await public(app, "!followage nadie") == ["no encontré a ese usuario"]
+
+
+async def test_viewer_cooldown_but_not_for_mods(make_app):
+    app = await make_app()
+    assert len(await public(app, "!uptime")) == 1
+    assert await public(app, "!uptime", reset=False) == []
+    assert await public(app, "!comandos", reset=False) != []  # cada comando tiene su espera
+    for _ in range(2):
+        await app.on_message(mod("!uptime"))
+    await settle(app)
+    assert app.twitch.chat[-2:] == ["Canal no está en directo"] * 2
+
+
+async def test_viewer_command_answers_only_if_its_message_survives(make_app):
+    """La respuesta puede repetir su texto ({touser}, {args}): si el mensaje se borra, no se contesta."""
+    app = await make_app()
+    app.custom["abrazo"] = "{user} abraza a {touser} {args}"
+    await app.on_message(msg("!abrazo eres un idiota"))
+    await settle(app)
+    assert app.twitch.chat == []  # todavía sin veredicto: no contesta antes de moderar
+    d = await app._handle(app.queue.get_nowait())
+    await settle(app)
+    assert d.kind is Kind.DELETE and app._cmd_waiting == {}
+    assert not any("abraza" in line for line in app.twitch.chat)  # solo el aviso de borrado
+    assert await public(app, "!abrazo @Pepe fuerte") == ["amigo abraza a Pepe @Pepe fuerte"]
+
+
+async def test_unreviewed_command_does_not_repeat_viewer_text(make_app):
+    """Fallo abierto (modelo caído o cola atrasada): el mensaje pasa sin revisar y el bot no repite lo que
+    escribió, para que nadie le haga decir un insulto tirando el modelo o inundando el chat."""
+    app = await make_app()
+    app.custom["abrazo"] = "{user} abraza a {touser}"
+    app.custom["frase"] = "{user} dice: {args}"
+    app.custom["discord"] = "discord.gg/x"
+    app.llm.fail = True
+    await send(app, msg("hola"))  # el modelo cae: aviso en el chat antes de probar los comandos
+    await settle(app)
+    assert await public(app, "!abrazo eres un idiota") == []
+    assert await public(app, "!frase eres un idiota") == []
+    assert await public(app, "!follow @troll") == []
+    assert await public(app, "!abrazo") == ["amigo abraza a amigo"]  # sin texto suyo que repetir
+    assert await public(app, "!discord") == ["discord.gg/x"]
+    assert await public(app, "!uptime") == ["Canal no está en directo"]
+    app.llm.fail = False
+    await send(app, msg("hola"))  # el modelo vuelve: aviso en el chat
+    await settle(app)
+    assert await public(app, "!abrazo idiota", ts=time.monotonic() - 10) == []  # cola atrasada
+    assert await public(app, "!abrazo @Pepe") == ["amigo abraza a Pepe"]  # revisado: contesta normal
+
+
+async def test_mod_command_answers_at_once(make_app):
+    app = await make_app()
+    app.custom["abrazo"] = "{user} abraza a {touser}"
+    await app.on_message(mod("!abrazo @Pepe"))
+    await settle(app)
+    assert app.twitch.chat == ["mod abraza a Pepe"]
+
+
+async def test_unknown_or_mods_only_commands_are_ignored(make_app):
+    app = await make_app()
+    assert await public(app, "!noexiste") == []
+    assert await public(app, "!so @amigo") == []  # solo mods
+    assert app.twitch.shoutouts == []
+
+
+async def test_chat_created_commands(make_app):
+    app = await make_app()
+    reply = await say_cmd(app, "!papoi cmd add !Hola Hola {user}, bienvenido a {touser}")
+    assert "!hola creado" in reply
+    assert await public(app, "!hola @Pepe") == ["Hola amigo, bienvenido a Pepe"]
+    assert "ya existe" in await say_cmd(app, "!papoi cmd add !hola otra")
+    assert "cambiado" in await say_cmd(app, "!papoi cmd edit !hola Qué tal {args}")
+    assert await public(app, "!hola a todos") == ["Qué tal a todos"]
+    assert "comando del bot" in await say_cmd(app, "!papoi cmd add !uptime x")
+    assert "!hola" in await say_cmd(app, "!papoi cmd list")
+    assert "borrado" in await say_cmd(app, "!papoi cmd del !hola")
+    assert await public(app, "!hola") == []
+    assert app.store.custom_commands() == {}
+
+
+async def test_file_commands_reload_and_chat_override(make_app, tmp_path):
+    app = await make_app()
+
+    async def no_emotes(announce=False):
+        pass
+
+    app.load_emotes = no_emotes  # !papoi reload recarga también los emotes de 7TV/BTTV/FFZ
+    (tmp_path / "comandos.yaml").write_text(
+        "comandos:\n  discord:\n    respuesta: discord.gg/x\n    alias: [dc]\n"
+        "nicknames:\n  - juego: Minecraft\n    alias: [mc]\n    nick: MiNick\n", encoding="utf-8")
+    assert "comandos recargados" in await say_cmd(app, "!papoi reload")
+    assert await public(app, "!dc") == ["discord.gg/x"]
+    assert "está en comandos.yaml" in await say_cmd(app, "!papoi cmd del !discord")
+    assert "manda sobre" in await say_cmd(app, "!papoi cmd edit !discord discord.gg/nuevo")
+    assert await public(app, "!discord") == ["discord.gg/nuevo"]
+    app.game = "Minecraft"
+    assert await public(app, "!nickname") == ["Nick de Canal en Minecraft: MiNick"]
+    assert await public(app, "!nick valorant") == ["No tengo ese juego. Nicks de Canal: Minecraft: MiNick"]
+    (tmp_path / "comandos.yaml").write_text("comandos:\n  uptime:\n    respuesta: x\n", encoding="utf-8")
+    assert "tiene un error" in await say_cmd(app, "!papoi reload")
+    assert "discord" in app.cmds.commands  # sigue con los anteriores
+
+
+async def test_title_and_category_show_for_viewers_change_for_mods(make_app):
+    app = await title_app(make_app)
+    app.title, app.game = "Título viejo", "Minecraft"
+    assert await public(app, "!title algo nuevo") == ["Título: Título viejo"]
+    assert app.twitch.titles == []
+    assert await public(app, "!juego") == ["Categoría: Minecraft"]
+    await app.on_message(mod("!titulo Jugando con @amigo"))
+    await settle(app)
+    assert app.twitch.titles == ["Jugando con @amigo"] and "título cambiado" in app.twitch.chat[-1]
+
+
+async def test_shoutout_command(make_app):
+    app = await make_app()
+    await app.on_message(mod("!so @amigo"))
+    await settle(app)
+    assert app.twitch.chat == ["¡Vayan a seguir a Amigo! twitch.tv/amigo — la última vez estaba con Minecraft 💜"]
+    assert app.twitch.shoutouts == ["u9"]
+
+
+async def test_raid_and_bits_are_thanked_live(make_app):
+    app = await make_app()
+    await app.on_chat_event(ChatEvent("raid", "Raider", "r1", "raider", viewers=3))
+    assert app.twitch.chat == [] and app.twitch.shoutouts == []  # fuera de directo
+    app.live = True
+    await app.on_chat_event(ChatEvent("raid", "Raider", "r1", "raider", viewers=3))
+    await app.on_message(ChatMsg(id="b1", user_id="u9", login="amigo", text="Cheer100 vamos", ts=time.monotonic(),
+                                 bits=100))
+    await settle(app)
+    assert app.twitch.chat == ["¡Raider llegó con una raid de 3! Bienvenidos 🎉 Síganle en twitch.tv/raider",
+                               "¡Gracias por los 100 bits, amigo! 💎"]
+    app.queue.get_nowait()  # el mensaje con bits se modera como cualquier otro
+    assert app.twitch.shoutouts == ["r1"]

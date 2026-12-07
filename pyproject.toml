@@ -5,7 +5,7 @@ description = "Bot de moderación para el chat de Twitch con un modelo de lengua
 readme = "README.md"
 license = "MIT"
 authors = [
-    { name = "Rafael Ibarra", email = "ibarrabeltran.rafael@gmail.com" }
+    { name = "Rafael Ibarra" }
 ]
 requires-python = ">=3.13"
 dependencies = [

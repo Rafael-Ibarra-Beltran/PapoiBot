@@ -69,6 +69,20 @@ MIGRATIONS = [
     """,
     # 5: historial de títulos del stream (el estilo que imita el modelo al generar uno)
     "CREATE TABLE titles (title TEXT PRIMARY KEY, ts REAL NOT NULL);",
+    # 6: comandos creados desde el chat (!papoi cmd) y follows ya agradecidos
+    """
+    CREATE TABLE custom_commands (
+        name TEXT PRIMARY KEY COLLATE NOCASE,
+        response TEXT NOT NULL,
+        added_by TEXT NOT NULL,
+        ts REAL NOT NULL
+    );
+    CREATE TABLE follows_thanked (
+        user_id TEXT PRIMARY KEY,
+        login TEXT NOT NULL,
+        ts REAL NOT NULL
+    );
+    """,
 ]
 
 
@@ -270,3 +284,28 @@ class Store:
 
     def recent_titles(self, n: int) -> list[str]:
         return [r[0] for r in self.db.execute("SELECT title FROM titles ORDER BY ts DESC LIMIT ?", (n,))]
+
+    # ---------- comandos del chat (!papoi cmd) ----------
+
+    def set_command(self, name: str, response: str, added_by: str, now: float | None = None) -> None:
+        self.db.execute("INSERT OR REPLACE INTO custom_commands (name, response, added_by, ts) VALUES (?,?,?,?)",
+                        (name, response, added_by, now or time.time()))
+        self.db.commit()
+
+    def delete_command(self, name: str) -> bool:
+        cur = self.db.execute("DELETE FROM custom_commands WHERE name=?", (name,))
+        self.db.commit()
+        return cur.rowcount > 0
+
+    def custom_commands(self) -> dict[str, str]:
+        return {r[0].lower(): r[1] for r in self.db.execute("SELECT name, response FROM custom_commands ORDER BY name")}
+
+    # ---------- follows agradecidos ----------
+
+    def follow_thanked(self, user_id: str) -> bool:
+        return self.db.execute("SELECT 1 FROM follows_thanked WHERE user_id=?", (user_id,)).fetchone() is not None
+
+    def mark_follow_thanked(self, user_id: str, login: str, now: float | None = None) -> None:
+        self.db.execute("INSERT OR IGNORE INTO follows_thanked (user_id, login, ts) VALUES (?,?,?)",
+                        (user_id, login, now or time.time()))
+        self.db.commit()

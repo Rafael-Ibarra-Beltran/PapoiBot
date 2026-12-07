@@ -5,7 +5,8 @@ from __future__ import annotations
 PREFIX = "!papoi"
 HELP = (
     "comandos: !papoi status | stats | shadow on|off | undo <usuario> | perdonar <usuario> | "
-    "strikes <usuario> | confiar <usuario> | desconfiar <usuario> | categoria [nombre|auto] | titulo [texto|generar [idea]|ok] | reload"
+    "strikes <usuario> | confiar <usuario> | desconfiar <usuario> | categoria [nombre|auto] | titulo [texto|generar [idea]|ok] | "
+    "cmd add|edit|del|list !nombre [texto] | reload"
 )
 
 

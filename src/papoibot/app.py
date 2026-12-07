@@ -9,22 +9,44 @@ import os
 import time
 from collections import Counter, deque
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import httpx
 
-from .alerts import Alerts
 from . import titles
-from .category import HOLD, AutoCategory, Category
+from .alerts import Alerts
 from .anon import anonymize_example
+from .category import HOLD, AutoCategory, Category
+from .chatcmds import (
+    BUILTINS,
+    MODS_ONLY,
+    VALID_NAME,
+    CommandFile,
+    Cooldowns,
+    TextCommand,
+    cmd_name,
+    hace,
+    load_commands,
+    render,
+    repeats_user_text,
+)
 from .chatlog import ChatLog
-from .classifier import ChatLine, Classifier, ClassifyInput, GenerationTruncated, LlamaClient, Verdict, fragment_count
+from .classifier import (
+    ChatLine,
+    Classifier,
+    ClassifyInput,
+    GenerationTruncated,
+    LlamaClient,
+    Verdict,
+    fragment_count,
+)
 from .commands import HELP, parse_command
 from .config import Config
 from .context import ChatContext, ChatMsg, Snapshot
 from .decide import Decision, HeldAction, Kind, decide, decide_held
 from .emotes import Emotes
+from .events import ChatEvent, Thanks
 from .games import Detected, detect, scan_processes, steam_apps
 from .metrics import Metrics
 from .normalize import normalize
@@ -105,11 +127,22 @@ class App:
         self._cat_wake = asyncio.Event()
         self._cat_cache: dict[str, Category] = {}
         self._cat_miss: dict[str, float] = {}
-        self._cat_shown: Category | None = None  # último aviso de sombra o de error, para no repetirlo
+        self._cat_shown: Category | None = None  # último aviso de error, para no repetirlo
         # token de la cuenta del canal: categoría y título
         self.channel_ready = False
         self.channel_error = "falta autorizar la cuenta del canal: ejecuta 'papoibot auth-canal'"
         self._title_proposal: tuple[str, float] | None = None  # (título, cuándo) a la espera de "ok"
+        # comandos públicos y agradecimientos
+        self.cmd_path = base_dir / cfg.comandos.archivo
+        self.cmds = CommandFile()
+        if err := self.load_cmd_file():
+            self.alerts.send("error", f"{cfg.comandos.archivo} tiene un error, arranco sin sus comandos: {err}")
+        self.custom = self.store.custom_commands()  # !papoi cmd: nombre → respuesta
+        self._cmd_waiting: dict[str, ChatMsg] = {}  # id → comando de un espectador a la espera de su veredicto
+        self.cooldowns = Cooldowns()
+        self.thanks = Thanks(cfg.eventos, store=self.store, say=self._announce, is_live=lambda: self.live,
+                             alert=lambda text: self.alerts.send("aviso", text, discord=True),
+                             shoutout=self._shoutout, spawn=self._spawn)
 
     # ---------- ciclo de vida ----------
 
@@ -133,6 +166,14 @@ class App:
             except Exception as e:  # sin AutoMod el resto sigue funcionando
                 self.alerts.send("error", f"no pude suscribirme a los mensajes retenidos por AutoMod: {e!r}")
         await self._connect_channel()
+        if self.cfg.eventos.enabled:  # cada suscripción por separado: si una falla, la otra sigue
+            subscriptions = (("subs, regalos y raids", lambda: self.twitch.listen_notifications(self.on_chat_event)),
+                             ("follows", lambda: self.twitch.listen_follows(self.on_follow)))
+            for what, subscribe in subscriptions:
+                try:
+                    await subscribe()
+                except Exception as e:  # sin agradecimientos el resto sigue funcionando
+                    self.alerts.send("error", f"no pude suscribirme a {what}: {e!r}")
         self._chat("PapoiBot activo")
         tasks = [asyncio.create_task(self.worker()) for _ in range(self.cfg.bot.workers)]
         tasks += [asyncio.create_task(self._poll_channel_info()), asyncio.create_task(self._purge_hourly()),
@@ -189,6 +230,7 @@ class App:
                 if title and title != self.title:
                     self.store.add_title(title, now=self.clock(), keep=TITLE_HISTORY)
                 self.game, self.title = game, title
+                self.live = await self.twitch.is_live()  # agradecimientos solo en directo
             except Exception as e:  # no crítico: el contexto de juego es una ayuda
                 log.warning("no se pudo leer la info del canal: %s", e)
             await asyncio.sleep(60)
@@ -227,7 +269,7 @@ class App:
         if c.escenas:
             self.obs = ObsScene(c.obs_url, c.obs_password, self._cat_wake.set, self.alerts.send)
             obs_task = asyncio.create_task(self.obs.run())
-        self.alerts.send("info", "categoría automática activa" + (" (modo sombra: solo registra)" if self.shadow else ""))
+        self.alerts.send("info", "categoría automática activa")
         last_poll = -1e9
         try:
             while True:
@@ -292,11 +334,7 @@ class App:
         return cat
 
     async def _apply_category(self, target: Category) -> None:
-        if self.shadow:
-            if target != self._cat_shown:
-                self._cat_shown = target
-                self.alerts.send("info", f"[sombra] cambiaría la categoría a {target.name}")
-            return
+        # El modo sombra no frena la categoría ni el título: solo afecta a la moderación.
         try:
             await self.twitch.set_category(target.id)
         except Exception as e:
@@ -340,9 +378,6 @@ class App:
         if cat is None:
             say(f"no encontré la categoría {query!r} en Twitch")
             return
-        if self.shadow:
-            say(f"[sombra] pondría la categoría {cat.name}")
-            return
         try:
             await self.twitch.set_category(cat.id)
         except Exception as e:
@@ -354,10 +389,11 @@ class App:
 
     # ---------- título ----------
 
-    async def title_command(self, msg: ChatMsg, args: list[str], say) -> None:
+    async def title_command(self, msg: ChatMsg, args: list[str], say, rest: str | None = None) -> None:
         # El título sale del texto tal cual (parse_command quita las @ y junta espacios).
-        parts = (msg.raw or msg.text).strip().split(None, 2)
-        rest = parts[2].strip() if len(parts) == 3 else ""
+        if rest is None:  # "!papoi titulo <texto>"; !title ya lo trae calculado
+            parts = (msg.raw or msg.text).strip().split(None, 2)
+            rest = parts[2].strip() if len(parts) == 3 else ""
         sub = args[0].lower() if args else ""
         if not args:
             pending = self._valid_proposal()
@@ -405,9 +441,6 @@ class App:
     async def _apply_title(self, title: str, say) -> bool:
         if not self.channel_ready:
             say(self.channel_error)
-            return False
-        if self.shadow:
-            say(f"[sombra] pondría el título: {title}")
             return False
         try:
             await self.twitch.set_title(title)
@@ -488,13 +521,27 @@ class App:
         if msg.privileged and (cmd := parse_command(msg.text)):
             await self.run_command(msg, *cmd)
             return
+        if msg.bits:
+            self.thanks.on_bits(msg.login, msg.bits)
+        # Comandos públicos: el de un mod se responde ya; el de cualquier otro, solo si su mensaje pasa la
+        # moderación (la respuesta puede repetir su texto con {touser} o {args}).
+        command = msg if msg.text.startswith("!") else None
+        if command and msg.privileged:
+            self._spawn(self.public_command(command))
+            command = None
         self.counts["vistos"] += 1
         s = self.emotes.strip(msg.text)
         if not s.text:
+            if command:
+                self._spawn(self.public_command(command))
             return  # solo emotes: no hay nada que revisar
         msg = self.ctx.add(replace(msg, text=s.text, emote_shaped=s.emote_shaped))
         if self._was_allowed(msg):
+            if command:
+                self._spawn(self.public_command(command))
             return  # PapoiBot lo aprobó en AutoMod hace un momento
+        if command:
+            self._cmd_waiting[msg.id] = command
         key = self.waves.observe(msg.user_id, msg.text)
         self._pending += 1
         self._idle.clear()
@@ -550,8 +597,10 @@ class App:
             del self._busy[msg.user_id]  # sin await entre el último "while mailbox" y aquí: nadie añade en medio
 
     async def _handle(self, msg: ChatMsg) -> Decision | None:
+        d = None
         try:
-            return await (self.process_held(msg) if msg.held else self.process(msg))
+            d = await (self.process_held(msg) if msg.held else self.process(msg))
+            return d
         except Exception as e:
             log.exception("error procesando %s", msg.id)
             try:
@@ -560,6 +609,11 @@ class App:
                 log.exception("no se pudo avisar del error")
             return None
         finally:
+            # Comando público a la espera: se responde si el mensaje no se marcó. Sin revisar (None: fallo
+            # abierto o error), solo si la respuesta no repite lo que escribió: así nadie hace que el bot
+            # diga un insulto atrasando la cola o tirando el modelo.
+            if (cmd := self._cmd_waiting.pop(msg.id, None)) is not None and (d is None or d.kind is Kind.NONE):
+                self._spawn(self.public_command(cmd, reviewed=d is not None))
             self._pending = max(0, self._pending - 1)
             if not self._pending:
                 self._idle.set()
@@ -817,11 +871,15 @@ class App:
 
     # ---------- comandos ----------
 
-    async def run_command(self, msg: ChatMsg, name: str, args: list[str]) -> None:
+    def _mod_say(self, msg: ChatMsg):
+        """Respuesta a un comando de mod: terminal y Discord, y en el chat con el prefijo "PapoiBot:"."""
         def say(text: str, chat: str | None = None) -> None:
             self.alerts.send("info", f"[{msg.login}] {text}", discord=True)
             self._chat(f"PapoiBot: {chat or text}")
+        return say
 
+    async def run_command(self, msg: ChatMsg, name: str, args: list[str]) -> None:
+        say = self._mod_say(msg)
         hours = self.policy.strikes.caducan_horas
         if name == "shadow" and args and args[0] in ("on", "off"):
             self.shadow = args[0] == "on"
@@ -852,7 +910,12 @@ class App:
             self.policy, self.classifier = policy, clf
             self.waves.clear()  # los veredictos guardados eran de la política anterior
             await self.load_emotes()
-            say("política recargada")
+            if err := self.load_cmd_file():
+                say(f"política recargada; {self.cfg.comandos.archivo} tiene un error, sigo con los comandos "
+                    f"anteriores: {err}", chat=f"política recargada; {self.cfg.comandos.archivo} tiene un error")
+            else:
+                n = len(self.cmds.names(mods=True))
+                say(f"política y comandos recargados ({n} en {self.cfg.comandos.archivo})")
         elif name == "undo" and args:
             await self.undo(args[0], say)
         elif name == "perdonar" and args:
@@ -881,6 +944,8 @@ class App:
             await self.category_command(args, say)
         elif name in ("titulo", "título"):
             await self.title_command(msg, args, say)
+        elif name == "cmd":
+            self.cmd_command(msg, say)
         elif name == "desconfiar" and args:
             user_id = self.store.untrust(args[0])
             if not user_id:
@@ -890,6 +955,177 @@ class App:
             say(f"@{args[0]} ya no está en la lista de confianza")
         else:
             say(HELP)
+
+    # ---------- comandos públicos ----------
+
+    def load_cmd_file(self) -> str | None:
+        """(Re)carga comandos.yaml. Si tiene un error se quedan los comandos anteriores y se devuelve el error."""
+        try:
+            self.cmds = load_commands(self.cmd_path)
+        except Exception as e:
+            return str(e)
+        return None
+
+    def cmd_command(self, msg: ChatMsg, say) -> None:
+        """!papoi cmd add|edit|del|list !nombre [texto]: comandos de texto creados desde el chat."""
+        file = self.cfg.comandos.archivo
+        # El texto sale tal cual (con emotes y @): parse_command quita las @.
+        parts = (msg.raw or msg.text).strip().split(None, 4)
+        sub = parts[2].lower() if len(parts) > 2 else ""
+        if sub == "list":
+            say(f"del chat: {' '.join(f'!{n}' for n in self.custom) or 'ninguno'} | "
+                f"de {file}: {' '.join(f'!{n}' for n in self.cmds.names(mods=True)) or 'ninguno'}")
+            return
+        if sub not in ("add", "edit", "del") or len(parts) < 4:
+            say("uso: !papoi cmd add|edit !nombre texto | del !nombre | list")
+            return
+        name = cmd_name(parts[3])
+        text = parts[4].strip() if len(parts) == 5 else ""
+        in_file = name in self.cmds.commands
+        if sub == "del":
+            if self.store.delete_command(name):
+                self.custom.pop(name, None)
+                say(f"!{name} borrado" + (f" (queda el de {file})" if in_file else ""))
+            else:
+                say(f"!{name} está en {file}: bórralo ahí" if in_file else f"!{name} no existe")
+            return
+        if not VALID_NAME.match(name) or name in BUILTINS or name == "papoi":
+            say(f"!{name} no se puede usar: es un comando del bot o tiene caracteres no válidos")
+            return
+        if not text:
+            say(f"falta el texto: !papoi cmd {sub} !{name} <texto>")
+            return
+        exists = name in self.custom or in_file
+        if sub == "add" and exists:
+            say(f"!{name} ya existe: usa !papoi cmd edit")
+            return
+        if sub == "edit" and not exists:
+            say(f"!{name} no existe: usa !papoi cmd add")
+            return
+        self.store.set_command(name, text, msg.login, now=self.clock())
+        self.custom[name] = text
+        say(f"!{name} {'creado' if sub == 'add' else 'cambiado'}" + (f" (manda sobre el de {file})" if in_file else ""))
+
+    async def public_command(self, msg: ChatMsg, reviewed: bool = True) -> None:
+        """!followage, !discord...: para todo el chat. Un "!algo" que no es un comando se ignora.
+
+        reviewed=False: el mensaje pasó sin revisar y no se contesta nada que repita lo que escribió.
+        """
+        parts = msg.text.split()
+        name = cmd_name(parts[0]) if parts else ""
+        args = [p.lstrip("@") for p in parts[1:]]
+        builtin = BUILTINS.get(name)
+        custom = None if builtin else self.custom.get(name)
+        text_cmd = None if builtin or custom is not None else self.cmds.commands.get(name)
+        if not builtin and custom is None and text_cmd is None:
+            return
+        mod = msg.privileged
+        if not mod and (builtin in MODS_ONLY or (text_cmd and text_cmd.mods_only)):
+            return
+        if not reviewed and self._repeats_input(msg, builtin, custom if custom is not None else text_cmd):
+            log.info("!%s de %s sin respuesta: su mensaje no se revisó y la respuesta repetiría su texto",
+                     name, msg.login)
+            return
+        cooldown = self.cfg.comandos.cooldown_s
+        if text_cmd and text_cmd.cooldown_s is not None:
+            cooldown = text_cmd.cooldown_s
+        if not mod and not self.cooldowns.ready(builtin or (text_cmd.name if text_cmd else name), cooldown):
+            return
+        try:
+            if builtin:
+                await self._builtin(builtin, msg, args)
+            else:
+                self._chat(self._fill(custom if custom is not None else text_cmd.response, msg, args))
+        except Exception as e:  # Twitch no respondió: el comando simplemente no contesta
+            log.warning("!%s de %s falló: %r", name, msg.login, e)
+
+    @staticmethod
+    def _repeats_input(msg: ChatMsg, builtin: str | None, cmd: str | TextCommand | None) -> bool:
+        """True si la respuesta copiaría al chat algo que el usuario escribió después del comando."""
+        if len((msg.raw or msg.text).split(None, 1)) < 2:
+            return False  # solo el comando: no hay texto suyo que repetir
+        if builtin:
+            return builtin == "followage"  # "<login> no sigue a…"; los demás no copian lo que escribió
+        return repeats_user_text(cmd.response if isinstance(cmd, TextCommand) else cmd or "")
+
+    def _fill(self, template: str, msg: ChatMsg, args: list[str]) -> str:
+        rest = (msg.raw or msg.text).strip().split(None, 1)
+        return render(template, user=msg.login, touser=args[0] if args else msg.login,
+                      args=rest[1] if len(rest) == 2 else "", game=self.game, title=self.title)
+
+    async def _builtin(self, name: str, msg: ChatMsg, args: list[str]) -> None:
+        chan = self.twitch.channel_name
+        if name == "comandos":
+            builtins = ["followage", "uptime", "title", "category", "nickname"] + (["so"] if msg.privileged else [])
+            names = dict.fromkeys([*builtins, *self.custom, *self.cmds.names(mods=msg.privileged)])
+            self._chat("Comandos: " + " ".join(f"!{n}" for n in names))
+        elif name == "followage":
+            login = args[0] if args else msg.login
+            if login.lower() == self.cfg.twitch.channel.lower():
+                self._chat(f"{chan} es el canal 😄")
+                return
+            user_id = await self.twitch.user_id(login) if args else msg.user_id
+            since = await self.twitch.follow_since(user_id) if user_id else None
+            if since is None:  # sin repetir lo que escribió si ese usuario no existe
+                self._chat(f"{login} no sigue a {chan}" if user_id else "no encontré a ese usuario")
+            else:
+                self._chat(f"{login} sigue a {chan} desde hace {hace(self.clock() - since.timestamp())} "
+                           f"({since.astimezone():%d/%m/%Y})")
+        elif name == "uptime":
+            started = await self.twitch.stream_started()
+            self._chat(f"{chan} lleva {hace(self.clock() - started.timestamp())} en directo" if started
+                       else f"{chan} no está en directo")
+        elif name == "title":
+            if msg.privileged and args:  # un mod lo cambia, como !papoi titulo <texto>
+                rest = (msg.raw or msg.text).strip().split(None, 1)[1].strip()
+                await self.title_command(msg, args, self._mod_say(msg), rest=rest)
+            else:
+                self._chat(f"Título: {self.title or '(sin título)'}")
+        elif name == "category":
+            if msg.privileged and args:  # un mod la cambia, como !papoi categoria <nombre>
+                await self.category_command(args, self._mod_say(msg))
+            else:
+                self._chat(f"Categoría: {self.game or '(sin categoría)'}")
+        elif name == "nickname":
+            query = " ".join(args) if args else self.game
+            if nick := (self.cmds.nickname(query) if query else None):
+                self._chat(f"Nick de {chan} en {nick.game}: {nick.nick}")
+                return
+            listed = " | ".join(f"{n.game}: {n.nick}" for n in self.cmds.nicknames if n.nick)
+            missing = "No tengo ese juego. " if args else ""  # sin repetir lo que escribió
+            self._chat(f"{missing}Nicks de {chan}: {listed}" if listed else "Todavía no hay nicks configurados")
+        elif name == "so":
+            if not args:
+                self._chat("uso: !so @canal")
+                return
+            user_id = await self.twitch.user_id(args[0])
+            if not user_id:
+                self._chat(f"no encontré a {args[0]}")
+                return
+            display, game = await self.twitch.channel_info_of(user_id)
+            self._chat(render(self.cfg.comandos.so, user=display or args[0], login=args[0].lower(),
+                              game=game or "algo"))
+            try:
+                await self._shoutout(user_id)
+            except Exception as e:
+                self.alerts.send("info", f"sin shoutout oficial para {args[0]} (Twitch exige directo y lo limita): {e}")
+
+    # ---------- agradecimientos ----------
+
+    def _announce(self, text: str) -> None:
+        self.alerts.send("info", f"chat: {text}")
+        self._chat(text)
+
+    async def _shoutout(self, user_id: str) -> None:
+        await self.twitch.shoutout(user_id)
+
+    async def on_follow(self, user_id: str, login: str, name: str) -> None:
+        self.chatlog.write({"t": "follow", "user_id": user_id, "login": login})
+        self.thanks.on_follow(user_id, login, name)
+
+    async def on_chat_event(self, ev: ChatEvent) -> None:
+        self.chatlog.write({"t": "evento", **asdict(ev)})
+        await self.thanks.on_event(ev)
 
     def _false_positive(self, row: FlagRow) -> dict:
         ex = {

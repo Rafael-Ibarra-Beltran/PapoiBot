@@ -5,6 +5,7 @@ __pycache__/
 *.db-wal
 *.db-shm
 config.toml
+comandos.yaml
 .env
 .tokens.json
 .tokens-canal.json

@@ -26,6 +26,7 @@ class ChatMsg:
     seq: int = 0  # orden de llegada; lo asigna ChatContext.add
     emote_shaped: bool = False  # todo el texto tiene forma de emote: se juzga sin el contexto del autor
     held: bool = False  # retenido por AutoMod: todavía no se ve en el chat
+    bits: int = 0  # bits del cheer que lleva el mensaje (0 si no es un cheer)
 
     @property
     def privileged(self) -> bool:

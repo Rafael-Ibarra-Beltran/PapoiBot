@@ -4,7 +4,7 @@ import time
 from datetime import UTC, datetime
 from types import SimpleNamespace as NS
 
-from papoibot.twitch_io import held_to_chat_msg, sent_at, submit, text_without_emotes
+from papoibot.twitch_io import held_to_chat_msg, sent_at, submit, text_without_emotes, to_chat_msg
 
 
 def frag(type_, text):
@@ -70,3 +70,14 @@ def test_held_v2_payload():
     assert abs(msg.sent_at - datetime(2026, 11, 29, 8, 0, 0, 123456, tzinfo=UTC).timestamp()) < 1e-6
     payload["event"]["reason"] = "blocked_term"
     assert held_to_chat_msg(payload) is None  # los términos bloqueados del canal los decide un mod
+
+
+def chat_event(cheer=None):
+    e = NS(message_id="m1", chatter_user_id="5", chatter_user_login="pepe", reply=None, badges=[], cheer=cheer,
+           message=NS(text="Cheer100 vamos", fragments=[frag("cheermote", "Cheer100"), frag("text", " vamos")]))
+    return NS(event=e, metadata=NS(message_timestamp=None))
+
+
+def test_cheer_bits_reach_chat_msg():
+    assert to_chat_msg(chat_event(NS(bits=100))).bits == 100
+    assert to_chat_msg(chat_event()).bits == 0
