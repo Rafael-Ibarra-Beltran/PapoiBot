@@ -93,6 +93,20 @@ class CommandsConfig(BaseModel):
     so: str = "¡Vayan a seguir a {user}! twitch.tv/{login} — la última vez estaba con {game} 💜"
 
 
+class SpotifyConfig(BaseModel):
+    """Peticiones de canciones (!sr) y controles de Spotify para mods. Requiere `papoibot auth-spotify`."""
+
+    enabled: bool = False
+    client_id: str = ""  # app de https://developer.spotify.com/dashboard (PKCE: sin secreto)
+    puerto: int = 8888  # URL de redirección de la app: http://127.0.0.1:8888/callback
+    token_file: str = ".tokens-spotify.json"
+    solo_en_directo: bool = True  # fuera de directo solo los mods pueden pedir canciones
+    cooldown_s: float = 60  # espera de cada persona entre peticiones (los mods no esperan)
+    max_por_usuario: int = 2  # canciones suyas esperando en la cola a la vez (0 = sin límite)
+    duracion_max_s: int = 600  # las canciones más largas no se aceptan (0 = sin límite)
+    explicitas: bool = False  # true: se aceptan canciones marcadas como explícitas
+
+
 class Config(BaseModel):
     twitch: TwitchConfig
     llm: LLMConfig = LLMConfig()
@@ -101,6 +115,7 @@ class Config(BaseModel):
     titulo: TitleConfig = TitleConfig()
     eventos: EventsConfig = EventsConfig()
     comandos: CommandsConfig = CommandsConfig()
+    spotify: SpotifyConfig = SpotifyConfig()
 
 
 SECRET_VAR = "TWITCH_CLIENT_SECRET"

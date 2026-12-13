@@ -12,14 +12,27 @@ def main() -> None:
 
     p = argparse.ArgumentParser(prog="papoibot", description=__doc__)
     p.add_argument("--config", default="config.toml", help="ruta a config.toml")
-    p.add_argument("comando", nargs="?", choices=["auth-canal"],
-                   help="auth-canal: autoriza la cuenta del canal para que el bot cambie la categoría (una vez)")
+    p.add_argument("comando", nargs="?", choices=["auth-canal", "auth-spotify"],
+                   help="auth-canal: autoriza la cuenta del canal para que el bot cambie la categoría (una vez); "
+                        "auth-spotify: conecta tu cuenta de Spotify para las peticiones de canciones (una vez)")
     args = p.parse_args()
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     path = Path(args.config).resolve()
     if not path.exists():
         raise SystemExit(f"no existe {path}. Copia config.example.toml a config.toml y rellénalo.")
     cfg = load_config(path)
+    if args.comando == "auth-spotify":
+        from .spotify import authorize, redirect_uri
+
+        s = cfg.spotify
+        if not s.client_id:
+            raise SystemExit("falta client_id en [spotify] de config.toml: crea la app en https://developer.spotify.com/dashboard")
+        token = path.parent / s.token_file
+        print(f"Se abre el navegador: inicia sesión con tu cuenta de Spotify (Premium). La app de Spotify debe "
+              f"tener exactamente esta URL de redirección: {redirect_uri(s.puerto)}")
+        authorize(s.client_id, s.puerto, token)
+        print(f"Listo: token guardado en {token}. Pon enabled = true en [spotify] de config.toml.")
+        return
     if not cfg.twitch.client_secret:
         raise SystemExit(f"falta el Client Secret: ponlo en {path.parent / '.env'} como TWITCH_CLIENT_SECRET=...")
     if args.comando == "auth-canal":

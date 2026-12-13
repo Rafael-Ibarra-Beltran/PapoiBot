@@ -52,6 +52,8 @@ from .metrics import Metrics
 from .normalize import normalize
 from .obs import ObsScene
 from .policy import NINGUNA, load_policy
+from .songs import SONG_CMDS, SongRequests
+from .spotify import Spotify
 from .store import FlagRow, Store
 from .twitch_io import TwitchIO
 from .waves import Waves
@@ -82,7 +84,7 @@ def _ms(seconds: float) -> float:
 
 class App:
     def __init__(self, cfg: Config, base_dir: Path, *, twitch=None, llm=None, alerts=None, emotes=None,
-                 clock: Callable[[], float] = time.time):
+                 spotify=None, clock: Callable[[], float] = time.time):
         b = cfg.bot
         self.cfg = cfg
         self.base = base_dir
@@ -143,6 +145,12 @@ class App:
         self.thanks = Thanks(cfg.eventos, store=self.store, say=self._announce, is_live=lambda: self.live,
                              alert=lambda text: self.alerts.send("aviso", text, discord=True),
                              shoutout=self._shoutout, spawn=self._spawn)
+        # peticiones de canciones
+        self.songs: SongRequests | None = None
+        if cfg.spotify.enabled:
+            sp = spotify or Spotify(cfg.spotify.client_id, base_dir / cfg.spotify.token_file)
+            self.songs = SongRequests(cfg.spotify, sp, say=self._chat, is_live=lambda: self.live,
+                                      alert=lambda level, text: self.alerts.send(level, text, discord=True))
 
     # ---------- ciclo de vida ----------
 
@@ -166,6 +174,8 @@ class App:
             except Exception as e:  # sin AutoMod el resto sigue funcionando
                 self.alerts.send("error", f"no pude suscribirme a los mensajes retenidos por AutoMod: {e!r}")
         await self._connect_channel()
+        if self.songs and not self.songs.spotify.authorized():
+            self.alerts.send("error", "falta autorizar Spotify: ejecuta 'papoibot auth-spotify' (!sr no funcionará)")
         if self.cfg.eventos.enabled:  # cada suscripción por separado: si una falla, la otra sigue
             subscriptions = (("subs, regalos y raids", lambda: self.twitch.listen_notifications(self.on_chat_event)),
                              ("follows", lambda: self.twitch.listen_follows(self.on_follow)))
@@ -190,6 +200,8 @@ class App:
             await self.twitch.close()
             await self.llm.close()
             await self.alerts.close()
+            if self.songs:
+                await self.songs.close()
             self.chatlog.close()
             self.store.close()
 
@@ -1015,6 +1027,8 @@ class App:
         name = cmd_name(parts[0]) if parts else ""
         args = [p.lstrip("@") for p in parts[1:]]
         builtin = BUILTINS.get(name)
+        if builtin in SONG_CMDS and self.songs is None:
+            return  # sin [spotify] activado, como si no existieran
         custom = None if builtin else self.custom.get(name)
         text_cmd = None if builtin or custom is not None else self.cmds.commands.get(name)
         if not builtin and custom is None and text_cmd is None:
@@ -1029,7 +1043,9 @@ class App:
         cooldown = self.cfg.comandos.cooldown_s
         if text_cmd and text_cmd.cooldown_s is not None:
             cooldown = text_cmd.cooldown_s
-        if not mod and not self.cooldowns.ready(builtin or (text_cmd.name if text_cmd else name), cooldown):
+        # !sr tiene su propia espera por persona: con la de todo el canal se perderían peticiones
+        if not mod and builtin != "sr" and not self.cooldowns.ready(builtin or (text_cmd.name if text_cmd else name),
+                                                                     cooldown):
             return
         try:
             if builtin:
@@ -1045,7 +1061,8 @@ class App:
         if len((msg.raw or msg.text).split(None, 1)) < 2:
             return False  # solo el comando: no hay texto suyo que repetir
         if builtin:
-            return builtin == "followage"  # "<login> no sigue a…"; los demás no copian lo que escribió
+            # "<login> no sigue a…" y la canción que encontró su búsqueda; los demás no copian lo que escribió
+            return builtin in ("followage", "sr")
         return repeats_user_text(cmd.response if isinstance(cmd, TextCommand) else cmd or "")
 
     def _fill(self, template: str, msg: ChatMsg, args: list[str]) -> str:
@@ -1057,6 +1074,9 @@ class App:
         chan = self.twitch.channel_name
         if name == "comandos":
             builtins = ["followage", "uptime", "title", "category", "nickname"] + (["so"] if msg.privileged else [])
+            if self.songs:
+                builtins += ["sr", "cancion", "cola"] + (["skip", "prev", "pause", "play", "volumen"]
+                                                         if msg.privileged else [])
             names = dict.fromkeys([*builtins, *self.custom, *self.cmds.names(mods=msg.privileged)])
             self._chat("Comandos: " + " ".join(f"!{n}" for n in names))
         elif name == "followage":
@@ -1094,6 +1114,9 @@ class App:
             listed = " | ".join(f"{n.game}: {n.nick}" for n in self.cmds.nicknames if n.nick)
             missing = "No tengo ese juego. " if args else ""  # sin repetir lo que escribió
             self._chat(f"{missing}Nicks de {chan}: {listed}" if listed else "Todavía no hay nicks configurados")
+        elif name in SONG_CMDS:
+            rest = msg.text.strip().split(None, 1)
+            await self.songs.handle(name, msg, args, rest[1].strip() if len(rest) == 2 else "")
         elif name == "so":
             if not args:
                 self._chat("uso: !so @canal")

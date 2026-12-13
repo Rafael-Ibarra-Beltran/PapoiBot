@@ -5,10 +5,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from conftest import FakeLLM
+from conftest import FakeLLM, FakeSpotify, track
 
 from papoibot.app import App
-from papoibot.config import BotConfig, Config, TwitchConfig
+from papoibot.config import BotConfig, Config, SpotifyConfig, TwitchConfig
 from papoibot.context import ChatMsg
 from papoibot.decide import Kind
 from papoibot.emotes import Emotes
@@ -95,14 +95,15 @@ class Clock:
 
 @pytest.fixture
 def make_app(tmp_path):
-    async def _make(shadow=False, chat=True, emotes=None):
+    async def _make(shadow=False, chat=True, emotes=None, spotify=None):
         cfg = Config(
             twitch=TwitchConfig(client_id="x", client_secret="y", channel="canal"),
             bot=BotConfig(shadow=shadow, policy=str(ROOT / "policy.yaml"), db="t.db",
                           false_positives_file="fp.jsonl", chat=chat),
+            spotify=SpotifyConfig(enabled=spotify is not None),
         )
         app = App(cfg, tmp_path, twitch=FakeTwitch(), llm=FakeLLM(), alerts=FakeAlerts(),
-                  emotes=emotes, clock=Clock())
+                  emotes=emotes, spotify=spotify, clock=Clock())
         await app.classifier.setup()
         return app
 
@@ -1039,3 +1040,68 @@ async def test_raid_and_bits_are_thanked_live(make_app):
                                "¡Gracias por los 100 bits, amigo! 💎"]
     app.queue.get_nowait()  # el mensaje con bits se modera como cualquier otro
     assert app.twitch.shoutouts == ["r1"]
+
+
+# ---------- peticiones de canciones ----------
+
+async def spotify_app(make_app, *tracks):
+    app = await make_app(spotify=FakeSpotify(*tracks))
+    app.live = True
+    app.songs.attempt_gap_s = 0
+    return app
+
+
+async def test_song_requests_from_two_viewers_within_seconds(make_app):
+    """La espera de !sr es por persona: dos viewers seguidos entran los dos (la de 10 s del canal no aplica)."""
+    app = await spotify_app(make_app, track("Uno"), track("Dos"))
+    assert await public(app, "!sr uno", reset=False) == ["🎵 @amigo añadió Uno — Artista"]
+    assert await public(app, "!sr dos", reset=False, user="u7", login="otra") == ["🎵 @otra añadió Dos — Artista"]
+    assert await public(app, "!sr dos", reset=False) == ["@amigo espera 1 min para pedir otra canción"]
+
+
+async def test_song_request_that_gets_deleted_is_not_queued(make_app):
+    app = await spotify_app(make_app, track("Uno"))
+    assert not any("añadió" in line for line in await public(app, "!sr eres un idiota"))
+    assert app.songs.spotify.searches == []
+
+
+async def test_music_controls_are_for_mods_only(make_app):
+    app = await spotify_app(make_app)
+    assert await public(app, "!skip") == []
+    assert await public(app, "!volumen 100") == []
+    assert app.songs.spotify.calls == []
+    await app.on_message(mod("!skip"))
+    await settle(app)
+    assert app.twitch.chat[-1] == "⏭️ Siguiente canción" and app.songs.spotify.calls == ["next"]
+
+
+async def test_unreviewed_song_request_is_ignored(make_app):
+    """Sin revisar (fallo abierto), el bot no anuncia en el chat ni encola lo que encontró su búsqueda."""
+    app = await spotify_app(make_app, track("Uno"))
+    app.llm.fail = True
+    await send(app, msg("hola"))
+    await settle(app)
+    assert await public(app, "!sr uno") == []
+    assert app.songs.spotify.calls == []
+    assert await public(app, "!cancion") == ["No suena nada en Spotify"]  # no repite nada suyo
+
+
+async def test_song_commands_are_silent_without_spotify(make_app):
+    app = await make_app()
+    assert app.songs is None
+    assert await public(app, "!sr uno") == []
+    before = len(app.twitch.chat)
+    await app.on_message(mod("!skip"))
+    await settle(app)
+    assert app.twitch.chat[before:] == []
+
+
+async def test_comandos_lists_song_commands(make_app):
+    app = await spotify_app(make_app)
+    reply = (await public(app, "!comandos"))[0]
+    assert "!sr" in reply and "!cola" in reply and "!skip" not in reply
+    await app.on_message(mod("!comandos"))
+    await settle(app)
+    assert "!skip" in app.twitch.chat[-1]
+    plain = await make_app()
+    assert "!sr" not in (await public(plain, "!comandos"))[0]

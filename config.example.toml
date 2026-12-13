@@ -82,3 +82,17 @@ nombres_prohibidos = []       # trozos de nombre que el bot nunca repite en el c
 archivo = "comandos.yaml"
 cooldown_s = 10               # un comando no se repite antes de esto (los mods no esperan)
 so = "¡Vayan a seguir a {user}! twitch.tv/{login} — la última vez estaba con {game} 💜"
+
+[spotify]
+# Peticiones de canciones (!sr) a la cola de tu Spotify y controles para mods (!skip, !pause, !play...).
+# Requiere Spotify Premium. Crea una app en https://developer.spotify.com/dashboard con la "Web API" y la
+# URL de redirección http://127.0.0.1:8888/callback (mismo puerto que "puerto"; localhost no vale).
+# Antes, una vez: uv run papoibot auth-spotify
+enabled = false
+client_id = ""                # Client ID de la app (no hace falta el secreto)
+puerto = 8888
+solo_en_directo = true        # fuera de directo solo los mods pueden pedir canciones
+cooldown_s = 60               # espera de cada persona entre peticiones (los mods no esperan)
+max_por_usuario = 2           # canciones suyas esperando en la cola a la vez (0 = sin límite)
+duracion_max_s = 600          # no se aceptan canciones más largas (0 = sin límite)
+explicitas = false            # true: se aceptan canciones marcadas como explícitas

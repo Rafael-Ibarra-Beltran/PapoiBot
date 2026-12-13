@@ -9,5 +9,6 @@ comandos.yaml
 .env
 .tokens.json
 .tokens-canal.json
+.tokens-spotify.json
 eval/results/
 logs/

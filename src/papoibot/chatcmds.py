@@ -23,8 +23,14 @@ BUILTINS = {
     "category": "category", "categoria": "category", "categoría": "category", "game": "category", "juego": "category",
     "nickname": "nickname", "nick": "nickname",
     "so": "so",
+    # Spotify ([spotify] en config.toml)
+    "sr": "sr", "songrequest": "sr",
+    "cancion": "song", "canción": "song", "song": "song",
+    "cola": "queue", "queue": "queue",
+    "skip": "skip", "prev": "prev", "pause": "pause", "pausa": "pause", "play": "play",
+    "volumen": "volume", "vol": "volume",
 }
-MODS_ONLY = {"so"}
+MODS_ONLY = {"so", "skip", "prev", "pause", "play", "volume"}
 VALID_NAME = re.compile(r"^[\wáéíóúüñ]{1,30}$")
 USER_TEXT = re.compile(r"\{(?:touser|args)\b")  # variables que copian lo que escribió quien usa el comando
 

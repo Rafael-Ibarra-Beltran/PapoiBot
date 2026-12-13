@@ -72,6 +72,7 @@ Además de moderar, PapoiBot cubre las tareas habituales de un bot de canal:
 - **Agradecimientos en el chat**: follows (agrupados, una sola vez por persona y sin caer en oleadas de follow-bots), raids con shoutout oficial, subs, resubs, regalos y bits. Solo en directo y con plantillas editables.
 - **Comandos para todo el chat**: `!followage`, `!uptime`, `!title`, `!category`, `!nickname` y `!so`.
 - **Comandos de texto propios**, definidos en `comandos.yaml` o creados desde el chat con `!papoi cmd`, con variables como `{user}` o `{game}`.
+- **Peticiones de canciones**: `!sr` añade a la cola de tu Spotify una búsqueda o un link de Spotify o YouTube, con espera y límite por persona. Los mods controlan la música con `!skip`, `!pause`, `!play` y `!volumen`.
 
 ### Operación
 
@@ -178,7 +179,7 @@ El modelo atiende una sola petición a la vez: mientras escribe el título (alre
 | Configuración | TOML (`tomllib`), YAML ([PyYAML](https://pyyaml.org/)) y validación con [pydantic](https://docs.pydantic.dev/) |
 | Persistencia | SQLite (strikes, acciones, lista de confianza, categorías, títulos, comandos y follows) y JSONL (registro del chat y banco de pruebas) |
 | Terminal | [rich](https://github.com/Textualize/rich) |
-| Integraciones | APIs públicas de 7TV, BTTV y FrankerFaceZ, y webhooks de Discord |
+| Integraciones | APIs públicas de 7TV, BTTV y FrankerFaceZ, webhooks de Discord, Web API de Spotify (PKCE) y oEmbed de YouTube |
 | Herramientas | [uv](https://docs.astral.sh/uv/), pytest y pytest-asyncio |
 
 ## Requisitos
@@ -187,6 +188,7 @@ El modelo atiende una sola petición a la vez: mientras escribe el título (alre
 - Python 3.13 o superior y [uv](https://docs.astral.sh/uv/).
 - Linux. Los scripts de `scripts/` usan Bash y la categoría automática lee los procesos de `/proc`.
 - Una cuenta de Twitch para el bot, con rol de moderador en el canal, y una app registrada en la consola de desarrolladores de Twitch.
+- Opcional, para las peticiones de canciones: Spotify Premium y una app en el panel de desarrolladores de Spotify.
 - Opcional, para la categoría automática: acceso a la cuenta del canal (para autorizarla una vez), OBS Studio 28 o superior (ya trae obs-websocket) si quieres usar escenas, y Steam para que los juegos se reconozcan solos.
 
 ## Instalación
@@ -237,6 +239,7 @@ La primera vez que arranques, se abrirá el navegador para autorizar. **Inicia s
 | | `moderator:manage:automod` | Revisar los mensajes que retiene AutoMod |
 | | `moderator:read:followers`, `moderator:manage:shoutouts` | Agradecer follows, `!followage`, shoutouts y `!so` |
 | Canal (`.tokens-canal.json`) | `channel:manage:broadcast` | Cambiar la categoría y el título |
+| Spotify (`.tokens-spotify.json`) | `user-read-playback-state`, `user-modify-playback-state` | Ver la cola y lo que suena, añadir canciones y controlar la reproducción |
 
 Cuando el bot necesita un permiso nuevo, vuelve a abrir el navegador una vez. Si tu navegador tiene abierta la sesión del canal, autoriza desde una **ventana privada** o desde un perfil con la sesión del bot. Si autorizas por error con la cuenta del canal, el bot se detiene y te pide borrar `.tokens.json`.
 
@@ -285,6 +288,11 @@ Cualquiera los puede usar. Cada comando espera `cooldown_s` (10 s) antes de resp
 | `!category` / `!categoria` / `!categoría` / `!game` / `!juego` | Muestra la categoría. Un mod con un nombre la cambia, como `!papoi categoria <nombre>` |
 | `!nickname [juego]` / `!nick` | Tu nick en el juego de la categoría actual, o en el que se pida (`!nick mc`). Sin nick para ese juego, la lista de todos. Se configuran en `comandos.yaml` |
 | `!so @canal` | **Solo mods.** Mensaje para seguir a ese canal con su última categoría y shoutout oficial de Twitch (solo en directo; Twitch permite 1 cada 2 min y 1 por canal cada hora) |
+| `!sr <canción o link>` / `!songrequest` | Añade una canción a la cola de Spotify: búsqueda por nombre, link de una canción de Spotify o link de YouTube (ver [Peticiones de canciones](#peticiones-de-canciones-spotify)). Un mod con `!sr off` / `!sr on` cierra o abre las peticiones |
+| `!cancion` / `!canción` / `!song` | Lo que suena en Spotify, quién lo pidió y su link |
+| `!cola` / `!queue` | Las 5 siguientes canciones y quién las pidió |
+| `!skip`, `!prev`, `!pause` / `!pausa`, `!play` | **Solo mods.** Siguiente canción, anterior, pausa y reanudar |
+| `!volumen <0-100>` / `!vol` | **Solo mods.** Volumen de Spotify |
 | `!discord`, `!redes`, `!lurk`… | Comandos de texto de `comandos.yaml` o creados con `!papoi cmd` |
 
 ### Comandos de mods (`!papoi`)
@@ -344,6 +352,7 @@ Los de categoría necesitan la [categoría automática](#categoría-automática-
 | `scripts/serve.sh [modelo.gguf]` | Arranca solo `llama-server` en la GPU. Variables: `PAPOI_MODEL`, `PAPOI_LLAMA_PORT` (8091), `PAPOI_PARALLEL` (igual a `workers`) y `PAPOI_LLAMA_EXTRA` |
 | `uv run papoibot [--config ruta]` | Arranca solo el bot, con `llama-server` ya en marcha. Por defecto lee `config.toml` |
 | `uv run papoibot auth-canal` | Autoriza una vez la cuenta del canal para cambiar la categoría y el título. Guarda el token en `.tokens-canal.json` |
+| `uv run papoibot auth-spotify` | Conecta tu cuenta de Spotify para `!sr` y los controles de música. Guarda el token en `.tokens-spotify.json` |
 | `uv run python scripts/etiquetar.py [logs...]` | Etiqueta casos reales del registro del chat (ver [Registro del chat y etiquetado](#registro-del-chat-y-etiquetado)) |
 | `uv run python eval/run_eval.py ...` | Evaluación de calidad y rendimiento (ver [Banco de pruebas](#banco-de-pruebas)) |
 | `uv run pytest` | Pruebas unitarias |
@@ -470,6 +479,30 @@ nicknames:
 
 Variables: `{user}` (quien lo usa), `{touser}` (lo primero que escribe después, sin `@`, o quien lo usa), `{args}` (todo lo que escribe después), `{game}` y `{title}`. Los nombres de los comandos integrados no se pueden usar. Después de editarlo, `!papoi reload`.
 
+### Peticiones de canciones (`[spotify]`)
+
+`!sr` añade canciones a la cola de **tu** Spotify, en el dispositivo donde lo tengas abierto. Hace falta Spotify Premium y que esté abierto y reproduciendo.
+
+1. Crea una app en el [panel de desarrolladores de Spotify](https://developer.spotify.com/dashboard). Marca **Web API** y añade la URL de redirección `http://127.0.0.1:8888/callback` tal cual: Spotify no acepta `localhost`.
+2. Copia su **Client ID** en `client_id` de `[spotify]`. No hace falta el secreto: la autorización usa PKCE.
+3. Ejecuta `uv run papoibot auth-spotify` e inicia sesión con tu cuenta de Spotify. Si algún día Spotify deja de aceptar el permiso, el bot avisa y basta con repetir este paso.
+4. Pon `enabled = true` y arranca el bot.
+
+| Opción | Por defecto | Descripción |
+|---|---|---|
+| `client_id` | `""` | Client ID de la app de Spotify |
+| `puerto` | `8888` | Puerto de la URL de redirección (debe coincidir con el de la app) |
+| `solo_en_directo` | `true` | Fuera de directo solo los mods pueden pedir canciones |
+| `cooldown_s` | `60` | Espera de cada persona entre peticiones (los mods no esperan) |
+| `max_por_usuario` | `2` | Canciones de una persona esperando en la cola a la vez (`0` = sin límite) |
+| `duracion_max_s` | `600` | No se aceptan canciones más largas (`0` = sin límite) |
+| `explicitas` | `false` | `true` acepta las canciones marcadas como explícitas |
+
+- **Qué acepta `!sr`**: texto (busca en Spotify y añade el primer resultado), un link de una canción de Spotify, o un link de YouTube (`youtube.com`, `youtu.be`, Shorts o YouTube Music). Del video se lee el título, se le quita lo que sobra («Official Video», «Lyrics»…) y se busca en Spotify; lo que no está en Spotify no se puede poner. Los links de álbumes, playlists y otras webs se rechazan.
+- **Moderación**: `!sr` pasa por la moderación como cualquier mensaje, y si el bot no pudo revisarlo (fallo abierto) no se atiende.
+- **Límites**: los mods se saltan la espera, el límite por persona y los filtros. Una canción que ya suena o que ya está en la cola no se repite.
+- **Lo que Spotify no permite**: quitar canciones de la cola. Si alguien pide una que no debía, un mod la salta con `!skip` cuando le toque. `!cola` enseña también lo que viene de la playlist o del autoplay.
+
 ### Política de moderación (`policy.yaml`)
 
 Define qué se modera: umbrales, AutoMod, strikes y timeouts, etiquetas de lo que *no* es infracción (`critica`, `juego`, `broma`), ejemplos permitidos, "falsos amigos" del juego y las categorías:
@@ -555,8 +588,8 @@ Las optimizaciones que lo hacen posible:
 
 ## Privacidad y seguridad
 
-- **Todo en local**: el modelo corre en tu GPU y los mensajes del chat no salen de tu PC hacia ningún servicio de IA.
-- **Secretos fuera del código**: el secreto de la app de Twitch y la contraseña de OBS van en `.env`. Los tokens OAuth (`.tokens.json` y `.tokens-canal.json`), `config.toml`, `comandos.yaml`, la base de datos y los registros del chat están en `.gitignore`.
+- **Todo en local**: el modelo corre en tu GPU y los mensajes del chat no salen de tu PC hacia ningún servicio de IA. Solo el texto de `!sr` sale hacia Spotify (y hacia YouTube si es un link de YouTube), si las peticiones de canciones están activadas.
+- **Secretos fuera del código**: el secreto de la app de Twitch y la contraseña de OBS van en `.env`. Los tokens OAuth (`.tokens.json`, `.tokens-canal.json` y `.tokens-spotify.json`), `config.toml`, `comandos.yaml`, la base de datos y los registros del chat están en `.gitignore`.
 - **Permisos mínimos**: la cuenta del canal solo concede `channel:manage:broadcast`; la moderación usa siempre la cuenta del bot.
 - **Datos anonimizados**: los casos que pasan al banco de pruebas se guardan con los usuarios renombrados (`viewer1`, `viewer2`…, `streamer`).
 - **Retención limitada**: el registro del chat se borra pasados `retention_days` días.
@@ -586,6 +619,8 @@ papoibot/
 │   ├── games.py           # qué juego está abierto: procesos de Steam/Proton y tabla de juegos
 │   ├── category.py        # cuándo cambiar la categoría: esperas, escenas y cambios a mano
 │   ├── obs.py             # escena activa de OBS por obs-websocket
+│   ├── spotify.py         # Web API de Spotify: autorización PKCE, búsqueda, cola y reproducción
+│   ├── songs.py           # !sr y controles de música: links de Spotify y YouTube, esperas y límites
 │   ├── titles.py          # títulos generados por el modelo: prompt con tu estilo y limpieza
 │   ├── metrics.py         # tiempos por etapa (p50 / p95)
 │   └── config.py          # lectura de config.toml y .env
@@ -614,6 +649,7 @@ papoibot/
 - [x] Cambiar la categoría del stream automáticamente según el juego abierto en el PC y la escena de OBS.
 - [x] Cambiar el título del stream desde el chat, a mano o con una propuesta del modelo local.
 - [x] Agradecer follows, raids, subs y bits, y comandos para todo el chat (`!followage`, `!uptime`, `!so`, comandos de texto).
+- [x] Peticiones de canciones a Spotify (`!sr`) y controles de música para mods.
 - [ ] Otras utilidades de gestión del canal en la misma línea.
 
 ## Licencia
