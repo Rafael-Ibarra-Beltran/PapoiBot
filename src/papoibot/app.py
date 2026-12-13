@@ -14,7 +14,7 @@ from pathlib import Path
 
 import httpx
 
-from . import titles
+from . import replies, titles
 from .alerts import Alerts
 from .anon import anonymize_example
 from .category import HOLD, AutoCategory, Category
@@ -52,7 +52,7 @@ from .metrics import Metrics
 from .normalize import normalize
 from .obs import ObsScene
 from .policy import NINGUNA, load_policy
-from .songs import SONG_CMDS, SongRequests
+from .songs import SONG_CMDS, SongRequests, is_song_link
 from .spotify import Spotify
 from .store import FlagRow, Store
 from .twitch_io import TwitchIO
@@ -72,6 +72,7 @@ CATEGORY_MISS_RETRY_S = 600  # una categoría que Twitch no encontró se vuelve 
 TITLE_PROPOSAL_S = 300  # una propuesta de título se puede aplicar con "ok" durante este tiempo
 TITLE_EXAMPLES = 8  # títulos recientes del canal que ve el modelo al generar uno
 TITLE_HISTORY = 20  # títulos que se guardan (y directos pasados con los que se llena la primera vez)
+REPLY_WAIT_S = 2  # una respuesta espera como mucho esto a que la moderación no tenga cola; si no, no se da
 
 
 def _duration(s: int) -> str:
@@ -142,6 +143,8 @@ class App:
         self.custom = self.store.custom_commands()  # !papoi cmd: nombre → respuesta
         self._cmd_waiting: dict[str, ChatMsg] = {}  # id → comando de un espectador a la espera de su veredicto
         self.cooldowns = Cooldowns()
+        self._reply_waiting: dict[str, ChatMsg] = {}  # id → mención al bot a la espera de su veredicto
+        self._replied: dict[str, float] = {}  # user_id ("" = todo el chat) → última respuesta (monotonic)
         self.thanks = Thanks(cfg.eventos, store=self.store, say=self._announce, is_live=lambda: self.live,
                              alert=lambda text: self.alerts.send("aviso", text, discord=True),
                              shoutout=self._shoutout, spawn=self._spawn)
@@ -528,6 +531,7 @@ class App:
             "juego": self.game or None,
         })
         if msg.user_id == self.twitch.bot_id:
+            self.ctx.add_own(msg)  # sus respuestas lo ven para seguir el hilo; la moderación, no
             return
         # Solo el broadcaster y los mods ejecutan comandos. De cualquier otro, "!papoi ..." es un mensaje normal.
         if msg.privileged and (cmd := parse_command(msg.text)):
@@ -548,12 +552,14 @@ class App:
                 self._spawn(self.public_command(command))
             return  # solo emotes: no hay nada que revisar
         msg = self.ctx.add(replace(msg, text=s.text, emote_shaped=s.emote_shaped))
-        if self._was_allowed(msg):
+        if self._was_allowed(msg) or self._song_link_only(msg):
             if command:
                 self._spawn(self.public_command(command))
-            return  # PapoiBot lo aprobó en AutoMod hace un momento
+            return  # PapoiBot lo aprobó en AutoMod hace un momento, o es un !sr con solo un enlace
         if command:
             self._cmd_waiting[msg.id] = command
+        elif not msg.text.startswith("!") and self._wants_reply(msg):
+            self._reply_waiting[msg.id] = msg
         key = self.waves.observe(msg.user_id, msg.text)
         self._pending += 1
         self._idle.clear()
@@ -626,6 +632,9 @@ class App:
             # diga un insulto atrasando la cola o tirando el modelo.
             if (cmd := self._cmd_waiting.pop(msg.id, None)) is not None and (d is None or d.kind is Kind.NONE):
                 self._spawn(self.public_command(cmd, reviewed=d is not None))
+            # Mención al bot: solo se contesta si su mensaje se revisó y no se marcó.
+            if (m := self._reply_waiting.pop(msg.id, None)) is not None and d is not None and d.kind is Kind.NONE:
+                self._spawn(self.reply(m))
             self._pending = max(0, self._pending - 1)
             if not self._pending:
                 self._idle.set()
@@ -1017,6 +1026,71 @@ class App:
         self.store.set_command(name, text, msg.login, now=self.clock())
         self.custom[name] = text
         say(f"!{name} {'creado' if sub == 'add' else 'cambiado'}" + (f" (manda sobre el de {file})" if in_file else ""))
+
+    def _song_link_only(self, msg: ChatMsg) -> bool:
+        """!sr con un enlace de canción y nada más: no hay texto que juzgar, y el modelo confunde con spam
+        los parámetros de rastreo de YouTube (?pp=ygUU…)."""
+        parts = msg.text.split()
+        return (self.songs is not None and len(parts) == 2 and BUILTINS.get(cmd_name(parts[0])) == "sr"
+                and is_song_link(parts[1]))
+
+    # ---------- respuestas a menciones ----------
+
+    def _wants_reply(self, msg: ChatMsg) -> bool:
+        """Etiqueta al bot (@bot) o responde a un mensaje suyo, y las respuestas están activas."""
+        if not (self.cfg.respuestas.enabled and self.cfg.bot.chat):
+            return False
+        bot = self.twitch.bot_login or ""
+        to_bot = msg.reply_to is not None and bool(bot) and msg.reply_to.user.lower() == bot.lower()
+        return to_bot or replies.mentions(msg.text, bot)
+
+    async def reply(self, msg: ChatMsg) -> None:
+        """Contesta con el modelo a quien mencionó al bot (su mensaje ya pasó la moderación).
+
+        La respuesta también pasa por el clasificador antes de enviarse. Cualquier fallo se descarta en
+        silencio: nunca cuenta como caída del modelo ni avisa a nadie.
+        """
+        r = self.cfg.respuestas
+        if r.solo_en_directo and not self.live and not msg.privileged:  # los mods pueden probarlo fuera de directo
+            return
+        now = time.monotonic()
+        last = self._replied
+        if not msg.privileged and (now - last.get("", -1e9) < r.cooldown_s
+                                   or now - last.get(msg.user_id, -1e9) < r.cooldown_usuario_s):
+            return  # los mods no esperan, como en los comandos
+        last[""] = last[msg.user_id] = now
+        try:  # la moderación va primero: con cola, no se responde
+            await asyncio.wait_for(self._idle.wait(), REPLY_WAIT_S)
+        except TimeoutError:
+            log.info("sin respuesta para %s: la moderación tiene cola", msg.login)
+            return
+        bot = self.twitch.bot_login
+        channel = self.ctx.recent(msg, self.cfg.bot.channel_context)
+        said = {(replies.clean(c.text, bot) or "").lower() for c in channel if c.user.lower() == bot.lower()}
+        try:
+            prompt = await self.llm.apply_template(replies.messages(
+                bot, r.personalidad, msg.login, msg.text, channel=channel, reply_to=msg.reply_to, game=self.game,
+                title=self.title, examples=r.ejemplos, abusive=replies.abusive(msg.text)))
+            text = None
+            for _ in range(2):  # si repite palabras o algo que ya dijo, se pide otra; si vuelve a fallar, no contesta
+                start = time.monotonic()
+                candidate = replies.clean(await self.llm.generate(prompt, max_tokens=r.max_tokens, temperature=0.8), bot)
+                log.info("respuesta para %s generada en %.0f ms", msg.login, (time.monotonic() - start) * 1000)
+                if candidate and not replies.repetitive(candidate) and candidate.lower() not in said:
+                    text = candidate
+                    break
+                log.warning("respuesta para %s descartada (vacía, con enlace o repetida): %r", msg.login, candidate)
+            if text is None:
+                return
+            v = await self.classifier.classify(ClassifyInput(author=bot, text=text, game=self.game or None,
+                                                             title=self.title or None))
+        except Exception as e:  # incluye GenerationTruncated: mejor nada que media frase
+            log.warning("no pude responder a %s: %r", msg.login, e)
+            return
+        if v.confidence >= self.policy.umbrales.avisar or self.thanks.blocked(text):
+            log.warning("respuesta para %s descartada (%s %.0f%%): %r", msg.login, v.category, v.confidence * 100, text)
+            return
+        self._chat(replies.address(text, msg.login))
 
     async def public_command(self, msg: ChatMsg, reviewed: bool = True) -> None:
         """!followage, !discord...: para todo el chat. Un "!algo" que no es un comando se ignora.

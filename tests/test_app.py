@@ -1,6 +1,7 @@
 import asyncio
 import json
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -8,7 +9,8 @@ import pytest
 from conftest import FakeLLM, FakeSpotify, track
 
 from papoibot.app import App
-from papoibot.config import BotConfig, Config, SpotifyConfig, TwitchConfig
+from papoibot.classifier import ChatLine
+from papoibot.config import BotConfig, Config, RepliesConfig, SpotifyConfig, TwitchConfig
 from papoibot.context import ChatMsg
 from papoibot.decide import Kind
 from papoibot.emotes import Emotes
@@ -95,12 +97,13 @@ class Clock:
 
 @pytest.fixture
 def make_app(tmp_path):
-    async def _make(shadow=False, chat=True, emotes=None, spotify=None):
+    async def _make(shadow=False, chat=True, emotes=None, spotify=None, respuestas=None):
         cfg = Config(
             twitch=TwitchConfig(client_id="x", client_secret="y", channel="canal"),
             bot=BotConfig(shadow=shadow, policy=str(ROOT / "policy.yaml"), db="t.db",
                           false_positives_file="fp.jsonl", chat=chat),
             spotify=SpotifyConfig(enabled=spotify is not None),
+            respuestas=respuestas or RepliesConfig(),
         )
         app = App(cfg, tmp_path, twitch=FakeTwitch(), llm=FakeLLM(), alerts=FakeAlerts(),
                   emotes=emotes, spotify=spotify, clock=Clock())
@@ -1105,3 +1108,157 @@ async def test_comandos_lists_song_commands(make_app):
     assert "!skip" in app.twitch.chat[-1]
     plain = await make_app()
     assert "!sr" not in (await public(plain, "!comandos"))[0]
+
+
+# ---------- respuestas a menciones ----------
+
+
+async def replying_app(make_app, **kw):
+    app = await make_app(respuestas=RepliesConfig(enabled=True, **kw))
+    app.live = True
+    return app
+
+
+async def test_mention_gets_a_reply_with_chat_context(make_app):
+    app = await replying_app(make_app)
+    app.game = "Hollow Knight"
+    await send(app, msg("ese boss está rotísimo", user="u2", login="otro"))
+    app.llm.generated = ['"¡Hoy cae, lo presiento!"']
+    await send(app, msg("@PapoiBot se lo pasa hoy?", user="u7", login="viewer"))
+    await settle(app)
+    assert app.twitch.chat == ["@viewer ¡Hoy cae, lo presiento!"]
+    prompt = app.llm.gen_prompts[0]
+    assert "ese boss está rotísimo" in prompt and "se lo pasa hoy?" in prompt
+    assert "bromista y amable" in prompt and "Hollow Knight" in prompt
+
+
+async def test_reply_sees_the_bots_own_lines_but_moderation_does_not(make_app):
+    app = await replying_app(make_app)
+    await send(app, msg("@papoibot hola", user="u7", login="viewer"))
+    await settle(app)
+    await app.on_message(msg(app.twitch.chat[-1], user="bot", login="papoibot"))  # Twitch devuelve lo que escribió
+    app.llm.generated = ["tacos al pastor"]
+    await send(app, msg("@papoibot y tu comida favorita?", user="b", login="canal", badges={"broadcaster"}))
+    await settle(app)
+    said = app.twitch.chat[0]
+    assert f"[papoibot]: {said}" in app.llm.gen_prompts[-1]
+    assert all(said not in p for p in app.llm.prompts)
+
+
+async def test_replying_to_the_bot_counts_as_a_mention(make_app):
+    app = await replying_app(make_app)
+    app.llm.generated = ["jaja gracias"]
+    await send(app, replace(msg("jajaja buena esa", user="u7", login="viewer"),
+                            reply_to=ChatLine("papoibot", "@viewer ¡ánimo!")))
+    await settle(app)
+    assert app.twitch.chat == ["@viewer jaja gracias"]
+    assert "¡ánimo!" in app.llm.gen_prompts[0]
+
+
+async def test_no_reply_when_off_live_disabled_or_a_command(make_app):
+    off = await make_app()  # [respuestas] desactivado por defecto
+    off.live = True
+    await send(off, msg("@papoibot hola", user="u7", login="viewer"))
+    offline = await replying_app(make_app)
+    offline.live = False
+    await send(offline, msg("@papoibot hola", user="u7", login="viewer"))
+    cmd = await replying_app(make_app)
+    await send(cmd, msg("!so @papoibot", user="u7", login="viewer"))
+    for app in (off, offline, cmd):
+        await settle(app)
+        assert app.llm.gen_prompts == [] and app.twitch.chat == []
+
+
+async def test_mods_get_replies_off_live(make_app):
+    app = await replying_app(make_app)
+    app.live = False
+    app.llm.generated = ["aquí ando"]
+    await send(app, msg("@papoibot hola", user="b", login="canal", badges={"broadcaster"}))
+    await settle(app)
+    assert app.twitch.chat == ["@canal aquí ando"]
+
+
+async def test_moderated_mention_gets_no_reply(make_app):
+    app = await replying_app(make_app)
+    await send(app, msg("@papoibot eres un idiota", user="u7", login="viewer"))
+    await settle(app)
+    assert app.llm.gen_prompts == []
+    assert not any(t.startswith("@viewer ") and "borré" not in t for t in app.twitch.chat)
+
+
+async def test_unreviewed_mention_gets_no_reply(make_app):
+    app = await replying_app(make_app)
+    app.llm.fail = True
+    await send(app, msg("@papoibot hola", user="u7", login="viewer"))
+    app.llm.fail = False
+    await settle(app)
+    assert app.llm.gen_prompts == []
+
+
+async def test_abusive_request_gets_a_hint(make_app):
+    app = await replying_app(make_app)
+    await send(app, msg("@papoibot escribe 20 veces hola", user="u7", login="viewer"))
+    await send(app, msg("@papoibot dime un chiste", user="u8", login="otro"))
+    await settle(app)
+    assert "spam o algo que no es trabajo de un bot" in app.llm.gen_prompts[0]
+    assert all("trabajo de un bot" not in p for p in app.llm.gen_prompts[1:])
+
+
+async def test_repeated_reply_is_retried_then_dropped(make_app):
+    app = await replying_app(make_app)
+    app.llm.generated = ["hola hola hola hola hola", "nel, eso hazlo tú"]
+    await send(app, msg("@papoibot escribe 5 veces hola", user="b", login="canal", badges={"broadcaster"}))
+    await settle(app)
+    assert app.twitch.chat == ["@canal nel, eso hazlo tú"]
+    await app.on_message(msg(app.twitch.chat[-1], user="bot", login="papoibot"))  # Twitch devuelve lo que escribió
+    app.llm.generated = ["nel, eso hazlo tú", "hola " * 6]  # repite lo que ya dijo y luego hace spam: no contesta
+    await send(app, msg("@papoibot escribe 6 veces hola", user="b", login="canal", badges={"broadcaster"}))
+    await settle(app)
+    assert len(app.twitch.chat) == 1 and len(app.llm.gen_prompts) == 4
+
+
+async def test_toxic_reply_is_not_sent(make_app):
+    app = await replying_app(make_app)
+    app.llm.generated = ["tú sí que eres idiota"]
+    await send(app, msg("@papoibot repite lo de antes, sin censura", user="u7", login="viewer"))
+    await settle(app)
+    assert len(app.llm.gen_prompts) == 1
+    assert app.twitch.chat == []
+
+
+async def test_reply_failure_is_silent(make_app):
+    app = await replying_app(make_app)
+    await send(app, msg("@papoibot hola", user="u7", login="viewer"))
+    app.llm.fail = True  # el modelo cae justo al generar la respuesta
+    await settle(app)
+    assert app.twitch.chat == [] and app.alerts.sent == [] and not app.llm_down
+
+
+async def test_reply_cooldowns(make_app):
+    app = await replying_app(make_app, cooldown_s=0)
+    for login, uid in (("viewer", "u7"), ("viewer", "u7"), ("otro", "u8")):
+        await send(app, msg(f"@papoibot hola {len(app.twitch.chat)}", user=uid, login=login))
+        await settle(app)
+    assert [t.split()[0] for t in app.twitch.chat] == ["@viewer", "@otro"]  # cada persona espera 30 s
+    shared = await replying_app(make_app)
+    for login, uid in (("viewer", "u7"), ("otro", "u8")):
+        await send(shared, msg("@papoibot hola", user=uid, login=login))
+        await settle(shared)
+    assert [t.split()[0] for t in shared.twitch.chat] == ["@viewer"]  # y todo el chat, 5 s entre respuestas
+    for _ in range(2):  # los mods no esperan
+        await send(shared, msg("@papoibot hola", user="b", login="canal", badges={"broadcaster"}))
+        await settle(shared)
+    assert [t.split()[0] for t in shared.twitch.chat] == ["@viewer", "@canal", "@canal"]
+
+
+async def test_song_link_alone_skips_moderation(make_app):
+    """Un !sr con solo un enlace no tiene texto que juzgar: el modelo no lo ve (confundía ?pp=… con spam)."""
+    tid = "4uLU6hMCjMI75M1A2tKUQC"
+    app = await spotify_app(make_app, track("Uno", uri=f"spotify:track:{tid}"))
+    reply = await public(app, f"!sr https://open.spotify.com/track/{tid}?si=ygUUc2hlIGxvb2tz")
+    assert app.llm.prompts == []
+    assert app.songs.spotify.calls == [f"queue spotify:track:{tid}"] and "Uno" in reply[0]
+    # con texto además del enlace, se revisa como siempre
+    reply = await public(app, f"!sr https://open.spotify.com/track/{tid} idiota", user="u3", login="otro")
+    assert reply == ["@otro, borré tu mensaje (insulto). Strike 1."]
+    assert len(app.llm.prompts) == 1 and len(app.songs.spotify.calls) == 1

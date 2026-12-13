@@ -96,3 +96,15 @@ cooldown_s = 60               # espera de cada persona entre peticiones (los mod
 max_por_usuario = 2           # canciones suyas esperando en la cola a la vez (0 = sin límite)
 duracion_max_s = 600          # no se aceptan canciones más largas (0 = sin límite)
 explicitas = false            # true: se aceptan canciones marcadas como explícitas
+
+[respuestas]
+# El bot contesta con el modelo local cuando lo etiquetan (@bot) o responden a un mensaje suyo. Solo si el
+# mensaje pasa la moderación, y su respuesta también pasa por el clasificador antes de enviarse.
+# Usa solo el chat reciente que ya tiene en memoria: no guarda nada nuevo de nadie.
+enabled = false
+solo_en_directo = true        # fuera de directo solo contesta a los mods y al broadcaster
+personalidad = "bromista y amable"   # quién es y cómo habla (entra tal cual en el prompt)
+ejemplos = []                 # mensajes de muestra con el estilo que quieres, p. ej. ["jaja se murió otra vez", "ni idea, eso lo decide el streamer"]
+cooldown_s = 5                # espera entre dos respuestas cualesquiera (los mods no esperan)
+cooldown_usuario_s = 30       # espera de cada persona entre respuestas (los mods no esperan)
+max_tokens = 80               # tope de cada respuesta (~1 s de modelo; la moderación espera mientras tanto)

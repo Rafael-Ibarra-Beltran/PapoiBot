@@ -107,6 +107,18 @@ class SpotifyConfig(BaseModel):
     explicitas: bool = False  # true: se aceptan canciones marcadas como explícitas
 
 
+class RepliesConfig(BaseModel):
+    """El bot contesta con el modelo local cuando lo etiquetan (@bot) o responden a un mensaje suyo."""
+
+    enabled: bool = False
+    solo_en_directo: bool = True  # fuera de directo solo contesta a los mods y al broadcaster
+    personalidad: str = "bromista y amable"  # tono de las respuestas: entra tal cual en el prompt
+    ejemplos: list[str] = []  # mensajes de muestra con el estilo que quieres: fijan el tono mejor que describirlo
+    cooldown_s: float = 5  # espera entre dos respuestas cualesquiera (los mods no esperan)
+    cooldown_usuario_s: float = 30  # espera de cada persona entre respuestas (los mods no esperan)
+    max_tokens: int = 80  # tope de cada respuesta (~1 s de modelo; la moderación espera mientras tanto)
+
+
 class Config(BaseModel):
     twitch: TwitchConfig
     llm: LLMConfig = LLMConfig()
@@ -116,6 +128,7 @@ class Config(BaseModel):
     eventos: EventsConfig = EventsConfig()
     comandos: CommandsConfig = CommandsConfig()
     spotify: SpotifyConfig = SpotifyConfig()
+    respuestas: RepliesConfig = RepliesConfig()
 
 
 SECRET_VAR = "TWITCH_CLIENT_SECRET"

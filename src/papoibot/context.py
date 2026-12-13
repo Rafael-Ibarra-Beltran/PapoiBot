@@ -56,6 +56,7 @@ class ChatContext:
         self._extra = channel_extra
         self._block_start = 0  # seq del primer mensaje del bloque actual
         self._by_user: dict[str, deque[ChatMsg]] = {}
+        self._own: deque[ChatMsg] = deque(maxlen=channel_n)  # mensajes del bot: solo los ven sus respuestas
         self._channel_n = channel_n
         self._author_n = author_n
         self._author_buf = author_n * AUTHOR_SLACK
@@ -84,6 +85,17 @@ class ChatContext:
             channel=[ChatLine(m.login, m.text) for m in channel],
             author_recent=recent[-self._author_n:],
         )
+
+    def recent(self, msg: ChatMsg, n: int) -> list[ChatLine]:
+        """Las n líneas anteriores a msg, sin lo borrado y con los mensajes del propio bot (para que siga el
+        hilo de lo que contestó). Solo lee: no mueve el bloque de snapshot."""
+        lines = sorted((m for m in (*self._channel, *self._own) if m.seq < msg.seq), key=lambda m: m.seq)
+        return [ChatLine(m.login, m.text) for m in lines[-n:]]
+
+    def add_own(self, msg: ChatMsg) -> None:
+        """Mensaje del propio bot. La moderación no lo ve (snapshot no lo incluye); las respuestas sí."""
+        self._seq += 1
+        self._own.append(replace(msg, seq=self._seq))
 
     def remove(self, message_ids: list[str]) -> None:
         """Quita mensajes borrados: el modelo ve el chat como lo ven los viewers.

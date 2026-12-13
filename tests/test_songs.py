@@ -7,7 +7,7 @@ from conftest import FakeSpotify, no_device, track
 
 from papoibot.config import SpotifyConfig
 from papoibot.context import ChatMsg
-from papoibot.songs import SongRequests, best_match, parse_request, youtube_query
+from papoibot.songs import SongRequests, best_match, is_song_link, parse_request, youtube_query
 from papoibot.spotify import Spotify, SpotifyAuthError, SpotifyError, pkce_pair
 
 TRACK_ID = "4uLU6hMCjMI75M1A2tKUQC"
@@ -33,6 +33,22 @@ TRACK_ID = "4uLU6hMCjMI75M1A2tKUQC"
 ])
 def test_parse_request(text, expected):
     assert parse_request(text) == expected
+
+
+@pytest.mark.parametrize("token, expected", [
+    ("https://www.youtube.com/watch?v=X2BYmmTI04I&pp=ygUUc2hlIGxvb2tzIHNvIHBlcmZlY3TSBwkJ6ggBhyohjO8%3D", True),
+    ("youtu.be/dQw4w9WgXcQ", True),
+    ("https://music.youtube.com/watch?v=dQw4w9WgXcQ&feature=share", True),
+    (f"https://open.spotify.com/intl-es/track/{TRACK_ID}?si=abc123", True),
+    (f"spotify:track:{TRACK_ID}", True),
+    ("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M", False),
+    ("https://www.youtube.com/@canal", False),
+    ("idiota.https://youtu.be/dQw4w9WgXcQ", False),  # texto pegado delante: se revisa
+    ("https://soundcloud.com/algo/cancion", False),
+    ("bohemian", False),
+])
+def test_is_song_link(token, expected):
+    assert is_song_link(token) is expected
 
 
 @pytest.mark.parametrize("title, channel, expected", [

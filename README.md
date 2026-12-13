@@ -73,6 +73,7 @@ Además de moderar, PapoiBot cubre las tareas habituales de un bot de canal:
 - **Comandos para todo el chat**: `!followage`, `!uptime`, `!title`, `!category`, `!nickname` y `!so`.
 - **Comandos de texto propios**, definidos en `comandos.yaml` o creados desde el chat con `!papoi cmd`, con variables como `{user}` o `{game}`.
 - **Peticiones de canciones**: `!sr` añade a la cola de tu Spotify una búsqueda o un link de Spotify o YouTube, con espera y límite por persona. Los mods controlan la música con `!skip`, `!pause`, `!play` y `!volumen`.
+- **Respuestas con el modelo local**: si alguien etiqueta al bot o responde a un mensaje suyo, contesta con el tono que elijas y el chat reciente como contexto. Solo a mensajes que pasan la moderación, y su propia respuesta también pasa por el clasificador.
 
 ### Operación
 
@@ -261,7 +262,8 @@ Con `chat = true` en `[bot]` (el valor por defecto), el bot escribe en el chat:
 - un aviso al borrar fuera del modo sombra: «@usuario, borré tu mensaje (categoría). Strike N». Manda como mucho un aviso por usuario cada minuto y 5 avisos cada 30 s, y ninguno por los mensajes de una oleada, para no inundar el chat en una raid;
 - «PapoiBot activo» al arrancar, y un aviso si el modelo se cae o vuelve;
 - «🎮 Categoría: …» cuando la categoría automática la cambia, solo en directo;
-- los agradecimientos por follows, raids, subs, regalos y bits (ver [Agradecimientos](#agradecimientos-eventos)).
+- los agradecimientos por follows, raids, subs, regalos y bits (ver [Agradecimientos](#agradecimientos-eventos));
+- las respuestas a quien lo etiqueta, si están activadas (ver [Respuestas](#respuestas-respuestas)).
 
 Con `chat = false`, todo sale solo en la terminal y en Discord.
 
@@ -499,9 +501,27 @@ Variables: `{user}` (quien lo usa), `{touser}` (lo primero que escribe después,
 | `explicitas` | `false` | `true` acepta las canciones marcadas como explícitas |
 
 - **Qué acepta `!sr`**: texto (busca en Spotify y añade el primer resultado), un link de una canción de Spotify, o un link de YouTube (`youtube.com`, `youtu.be`, Shorts o YouTube Music). Del video se lee el título, se le quita lo que sobra («Official Video», «Lyrics»…) y se busca en Spotify; lo que no está en Spotify no se puede poner. Los links de álbumes, playlists y otras webs se rechazan.
-- **Moderación**: `!sr` pasa por la moderación como cualquier mensaje, y si el bot no pudo revisarlo (fallo abierto) no se atiende.
+- **Moderación**: `!sr` pasa por la moderación como cualquier mensaje, y si el bot no pudo revisarlo (fallo abierto) no se atiende. La excepción es un `!sr` que solo trae un enlace de canción: no hay texto que juzgar, y el modelo confundía con spam los parámetros de rastreo de YouTube (`?pp=…`).
 - **Límites**: los mods se saltan la espera, el límite por persona y los filtros. Una canción que ya suena o que ya está en la cola no se repite.
 - **Lo que Spotify no permite**: quitar canciones de la cola. Si alguien pide una que no debía, un mod la salta con `!skip` cuando le toque. `!cola` enseña también lo que viene de la playlist o del autoplay.
+
+### Respuestas (`[respuestas]`)
+
+Con `enabled = true`, el bot contesta cuando alguien escribe `@cuenta_del_bot` o responde a un mensaje suyo. Genera la respuesta con el mismo modelo local que modera, con el juego, el título y las últimas líneas del chat como contexto, y la manda como «@usuario …».
+
+| Opción | Por defecto | Descripción |
+|---|---|---|
+| `solo_en_directo` | `true` | Fuera de directo solo contesta a los mods y al broadcaster |
+| `personalidad` | `"bromista y amable"` | Quién es y cómo habla; entra tal cual en el prompt |
+| `ejemplos` | `[]` | Mensajes de muestra con el estilo que quieres. Con un modelo pequeño fijan el tono mucho mejor que describirlo |
+| `cooldown_s` | `5` | Espera entre dos respuestas cualesquiera (los mods no esperan) |
+| `cooldown_usuario_s` | `30` | Espera de cada persona entre respuestas (los mods no esperan) |
+| `max_tokens` | `80` | Tope de cada respuesta |
+
+- **Moderación primero**: solo contesta si el mensaje que lo etiqueta se revisó y no se marcó. La respuesta pasa también por el clasificador y por `nombres_prohibidos`; si sale marcada, o lleva un enlace, no se envía. Así nadie consigue que el bot diga un insulto pidiéndoselo.
+- **Contra abusos**: no hace tareas, textos largos, código, listas ni cálculos complicados, y no repite palabras ni hace spam aunque se lo pidan; contesta con una negativa en broma. Si el mensaje pide algo así («escribe 20 veces…», «redáctame…», una cuenta con muchos números), el prompt lleva además un aviso explícito. Una respuesta que repite una palabra 4 veces o lo mismo que el bot acaba de decir se descarta y se pide otra; si la segunda tampoco sirve, no contesta.
+- **Sin frenar la moderación**: el modelo atiende una petición a la vez y una respuesta lo ocupa unos 0,3-0,9 s (medido con la GPU libre; con un juego abierto puede tardar más). Si hay mensajes esperando revisión, la respuesta espera como mucho 2 s y, si no, no se da. Un fallo al responder se descarta en silencio: no cuenta como caída del modelo.
+- **Sin memoria**: usa solo el chat reciente que el bot ya tiene en memoria para moderar, más sus propios mensajes recientes para seguir el hilo. No guarda nada nuevo de nadie.
 
 ### Política de moderación (`policy.yaml`)
 
@@ -593,6 +613,7 @@ Las optimizaciones que lo hacen posible:
 - **Permisos mínimos**: la cuenta del canal solo concede `channel:manage:broadcast`; la moderación usa siempre la cuenta del bot.
 - **Datos anonimizados**: los casos que pasan al banco de pruebas se guardan con los usuarios renombrados (`viewer1`, `viewer2`…, `streamer`).
 - **Retención limitada**: el registro del chat se borra pasados `retention_days` días.
+- **Respuestas sin memoria**: las [respuestas](#respuestas-respuestas) usan solo el chat reciente en memoria; no se guarda ningún perfil de nadie.
 
 ## Estructura del proyecto
 
@@ -622,6 +643,7 @@ papoibot/
 │   ├── spotify.py         # Web API de Spotify: autorización PKCE, búsqueda, cola y reproducción
 │   ├── songs.py           # !sr y controles de música: links de Spotify y YouTube, esperas y límites
 │   ├── titles.py          # títulos generados por el modelo: prompt con tu estilo y limpieza
+│   ├── replies.py         # respuestas a menciones: detección, prompt y limpieza
 │   ├── metrics.py         # tiempos por etapa (p50 / p95)
 │   └── config.py          # lectura de config.toml y .env
 ├── scripts/

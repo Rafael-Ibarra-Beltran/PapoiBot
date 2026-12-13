@@ -28,6 +28,8 @@ SPOTIFY_TRACK = re.compile(r"(?:open\.spotify\.com/(?:intl-[\w-]+/)?track/|spoti
 SPOTIFY_OTHER = re.compile(r"open\.spotify\.com/|spotify:|spotify\.link/", re.I)  # álbum, playlist, artista...
 YOUTUBE = re.compile(r"(?:youtube\.com/(?:watch\?(?:\S*?&)?v=|shorts/|live/|embed/)|youtu\.be/)([\w-]{11})")
 URL = re.compile(r"https?://|www\.", re.I)
+# El mensaje entero es el enlace: nada de texto pegado delante que se colaría sin revisar.
+SONG_LINK = re.compile(r"(?:https?://)?(?:[\w-]+\.)*(?:youtube\.com|youtu\.be|spotify\.com)/\S+|spotify:track:\w+", re.I)
 # Lo que sobra en el título de un video para buscarlo en Spotify: "(Official Video)", "[Letra]", "(4K Remaster)"...
 TITLE_NOISE = re.compile(
     r"[(\[][^)\]]*\b(?:official|oficial|video|vídeo|videoclip|clip|lyrics?|letra|audio|visuali[sz]er|hd|4k|mv)\b[^)\]]*[)\]]",
@@ -47,6 +49,11 @@ def parse_request(text: str) -> tuple[str, str]:
     if URL.search(text):
         return "invalid", ""
     return "search", " ".join(text.split())
+
+
+def is_song_link(token: str) -> bool:
+    """Un solo enlace a una canción de Spotify o a un video de YouTube, sin más texto."""
+    return SONG_LINK.fullmatch(token) is not None and parse_request(token)[0] in ("track", "youtube")
 
 
 def youtube_query(title: str, channel: str) -> str:
