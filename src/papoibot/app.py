@@ -56,6 +56,7 @@ from .songs import SONG_CMDS, SongRequests, is_song_link
 from .spotify import Spotify
 from .store import FlagRow, Store
 from .twitch_io import TwitchIO
+from .vip import VipTracker
 from .waves import Waves
 
 log = logging.getLogger(__name__)
@@ -154,6 +155,10 @@ class App:
             sp = spotify or Spotify(cfg.spotify.client_id, base_dir / cfg.spotify.token_file)
             self.songs = SongRequests(cfg.spotify, sp, say=self._chat, is_live=lambda: self.live,
                                       alert=lambda level, text: self.alerts.send(level, text, discord=True))
+        # VIP automático por asistencia
+        self.vip = VipTracker(cfg.vip, store=self.store, api=self.twitch, say=self._announce, clock=clock,
+                              alert=lambda level, text: self.alerts.send(level, text, discord=True),
+                              blocked=self.thanks.blocked)
 
     # ---------- ciclo de vida ----------
 
@@ -226,16 +231,23 @@ class App:
         self.alerts.send(level, f"latencia del modelo con contexto lleno: {ms:.0f} ms{hint}")
 
     async def _connect_channel(self) -> None:
-        """Token de la cuenta del canal (papoibot auth-canal), para cambiar la categoría y el título."""
+        """Token de la cuenta del canal (papoibot auth-canal), para cambiar la categoría y el título y dar VIP."""
         path = self.base / self.cfg.categoria.token_file
-        if not path.exists():
-            return
-        try:
-            await self.twitch.connect_channel(path)
-            self.channel_ready = True
-        except Exception as e:  # sin él, el bot modera igual
-            self.channel_error = str(e)
-            self.alerts.send("error", f"no pude cargar el token de la cuenta del canal: {e}")
+        v = self.cfg.vip
+        if path.exists():
+            try:
+                await self.twitch.connect_channel(path, vips=v.enabled)
+                self.channel_ready = True
+                self.vip.ready = self.twitch.vip_ready
+            except Exception as e:  # sin él, el bot modera igual
+                self.channel_error = str(e)
+                self.alerts.send("error", f"no pude cargar el token de la cuenta del canal: {e}")
+        if v.enabled:
+            if v.modo == "auto" and not self.vip.ready:
+                self.alerts.send("error", "VIP automático en modo prueba: falta el permiso de VIP en la cuenta del "
+                                          "canal. Ejecuta 'papoibot auth-canal' y reinicia el bot")
+            else:
+                self.alerts.send("info", f"VIP automático activo ({'de verdad' if self.vip.real else 'en prueba'})")
 
     async def _poll_channel_info(self) -> None:
         await self._seed_titles()
@@ -245,9 +257,15 @@ class App:
                 if title and title != self.title:
                     self.store.add_title(title, now=self.clock(), keep=TITLE_HISTORY)
                 self.game, self.title = game, title
-                self.live = await self.twitch.is_live()  # agradecimientos solo en directo
+                stream = await self.twitch.stream()
+                self.live = stream is not None  # agradecimientos solo en directo
             except Exception as e:  # no crítico: el contexto de juego es una ayuda
                 log.warning("no se pudo leer la info del canal: %s", e)
+            else:  # solo con una respuesta de Twitch: un error al preguntar no es un directo terminado
+                try:
+                    await self.vip.tick(stream)
+                except Exception as e:
+                    log.warning("VIP automático: %r", e)
             await asyncio.sleep(60)
 
     async def _seed_titles(self) -> None:
@@ -537,6 +555,7 @@ class App:
         if msg.privileged and (cmd := parse_command(msg.text)):
             await self.run_command(msg, *cmd)
             return
+        self.vip.on_message(msg.user_id, msg.login, msg.badges, msg.privileged)  # asistencia: cuenta todo, emotes también
         if msg.bits:
             self.thanks.on_bits(msg.login, msg.bits)
         # Comandos públicos: el de un mod se responde ya; el de cualquier otro, solo si su mensaje pasa la
@@ -645,7 +664,8 @@ class App:
         """Motivo por el que a este autor nunca se le borra; vacío si se le puede borrar."""
         if msg.privileged:
             return "autor mod/broadcaster, Twitch no permite borrarle"
-        if "vip" in msg.badges or msg.user_id in self.trusted:
+        # Los VIP que dio el bot se moderan como cualquiera: los ganó escribiendo, no por confianza.
+        if ("vip" in msg.badges and not self.vip.is_auto(msg.user_id)) or msg.user_id in self.trusted:
             return "autor de confianza (VIP o lista), solo aviso"
         return ""
 
@@ -774,6 +794,8 @@ class App:
         flag_id = self._record(msg, v, d, context, t, action=d.kind.value, strike_id=incident)
         if d.new_strike:
             self.store.add_strike(msg.user_id, msg.login, flag_id, shadow=False, now=now)
+            if self.vip.is_auto(msg.user_id):
+                self._spawn(self.vip.on_strike(msg.user_id, msg.login))
         if d.timeout_s:
             try:
                 async with self._helix:
@@ -967,6 +989,8 @@ class App:
             await self.title_command(msg, args, say)
         elif name == "cmd":
             self.cmd_command(msg, say)
+        elif name == "vip":
+            await self.vip_command(args, say)
         elif name == "desconfiar" and args:
             user_id = self.store.untrust(args[0])
             if not user_id:
@@ -976,6 +1000,34 @@ class App:
             say(f"@{args[0]} ya no está en la lista de confianza")
         else:
             say(HELP)
+
+    async def vip_command(self, args: list[str], say) -> None:
+        """!papoi vip [usuario | excluir|incluir|olvidar usuario]."""
+        sub = args[0].lower() if args else ""
+        if sub in ("excluir", "incluir", "olvidar"):
+            if len(args) < 2:
+                say(f"uso: !papoi vip {sub} <usuario>")
+                return
+            login = args[1]
+        elif args:
+            sub, login = "ver", args[0]
+        else:
+            say(await self.vip.summary())
+            return
+        user_id = self.store.vip_find(login)
+        if user_id is None and sub == "excluir":
+            user_id = await self.twitch.user_id(login)
+        if user_id is None:
+            say(f"no tengo datos de @{login}" if sub != "excluir" else f"no encontré a @{login}")
+            return
+        if sub == "ver":
+            say(self.vip.describe(user_id, login))
+        elif sub == "excluir":
+            say(await self.vip.exclude(user_id, login))
+        elif sub == "incluir":
+            say(self.vip.include(user_id, login))
+        else:
+            say(await self.vip.forget(user_id, login))
 
     # ---------- comandos públicos ----------
 

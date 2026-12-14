@@ -42,19 +42,24 @@ SCOPES = [
     AuthScope.MODERATOR_MANAGE_SHOUTOUTS,  # shoutout al recibir una raid y !so
 ]
 
-# Se piden a la cuenta del CANAL (papoibot auth-canal): solo para cambiar la categoría.
+# Se piden a la cuenta del CANAL (papoibot auth-canal): categoría, título y, con [vip] activado, VIP.
 CHANNEL_SCOPES = [AuthScope.CHANNEL_MANAGE_BROADCAST]  # PATCH /channels: categoría y título
+# Aparte: un token sin ellos sigue valiendo para la categoría y el título. twitchAPI comprueba READ en
+# GET /channels/vips aunque Twitch acepte MANAGE, por eso van los dos.
+VIP_SCOPES = [AuthScope.CHANNEL_READ_VIPS, AuthScope.CHANNEL_MANAGE_VIPS]
 
 
 async def _no_browser(twitch, scopes):
     raise RuntimeError("falta autorizar la cuenta del canal o su token caducó: ejecuta 'papoibot auth-canal'")
 
 
-async def authorize_channel(cfg: TwitchConfig, token_path: Path) -> str:
+async def authorize_channel(cfg: TwitchConfig, token_path: Path, *, vips: bool = False) -> str:
     """papoibot auth-canal: abre el navegador para la cuenta del canal y guarda su token aparte."""
     twitch = await Twitch(cfg.client_id, cfg.client_secret)
+    scopes = CHANNEL_SCOPES + VIP_SCOPES if vips else CHANNEL_SCOPES
     try:
-        await UserAuthenticationStorageHelper(twitch, CHANNEL_SCOPES, storage_path=PurePath(token_path)).bind()
+        # Si el token guardado no tiene todos los permisos, bind() abre el navegador para pedirlos.
+        await UserAuthenticationStorageHelper(twitch, scopes, storage_path=PurePath(token_path)).bind()
         me = await first(twitch.get_users())
         if me is None or me.login.lower() != cfg.channel.lower():
             Path(token_path).unlink(missing_ok=True)
@@ -184,7 +189,8 @@ class TwitchIO:
         self.cfg = cfg
         self.token_path = PurePath(base_dir / cfg.token_file)
         self.twitch: Twitch | None = None
-        self.channel_twitch: Twitch | None = None  # cuenta del canal, solo para cambiar la categoría
+        self.channel_twitch: Twitch | None = None  # cuenta del canal: categoría, título y VIP
+        self.vip_ready = False  # el token del canal tiene los permisos de VIP
         self.eventsub: EventSubWebsocket | None = None
         self.bot_id = ""
         self.bot_login = ""
@@ -289,6 +295,11 @@ class TwitchIO:
         r = await self.twitch.get_channel_followers(self.broadcaster_id, user_id=user_id)
         return r.data[0].followed_at if r.data else None
 
+    async def stream(self) -> tuple[str, float] | None:
+        """(id, inicio en epoch) del directo en curso, o None si no hay directo."""
+        s = await first(self.twitch.get_streams(user_id=[self.broadcaster_id]))
+        return (s.id, s.started_at.timestamp()) if s else None
+
     async def stream_started(self) -> datetime | None:
         """Inicio del directo en curso (None si no hay directo)."""
         stream = await first(self.twitch.get_streams(user_id=[self.broadcaster_id]))
@@ -299,22 +310,44 @@ class TwitchIO:
 
     # ---------- categoría ----------
 
-    async def connect_channel(self, token_path: Path) -> None:
-        """Carga el token de la cuenta del canal. Nunca abre el navegador: si falta o no sirve, lanza error."""
+    async def connect_channel(self, token_path: Path, *, vips: bool = False) -> None:
+        """Carga el token de la cuenta del canal. Nunca abre el navegador: si falta o no sirve, lanza error.
+
+        Con vips, primero lo intenta con los permisos de VIP; si el token no los tiene, sigue sin ellos
+        (vip_ready = False) para que la categoría y el título no dejen de funcionar.
+        """
         if not Path(token_path).exists():
             await _no_browser(None, None)
-        twitch = await Twitch(self.cfg.client_id, self.cfg.client_secret)
-        try:
-            await UserAuthenticationStorageHelper(twitch, CHANNEL_SCOPES, storage_path=PurePath(token_path),
-                                                  auth_generator_func=_no_browser).bind()
-            me = await first(twitch.get_users())
-            if me is None or me.id != self.broadcaster_id:
-                raise RuntimeError(f"{Path(token_path).name} es de {me.login if me else '?'}, no del canal "
-                                   f"{self.cfg.channel}: bórralo y ejecuta 'papoibot auth-canal'")
-        except BaseException:
-            await twitch.close()
-            raise
-        self.channel_twitch = twitch
+        attempts = [CHANNEL_SCOPES + VIP_SCOPES, CHANNEL_SCOPES] if vips else [CHANNEL_SCOPES]
+        for i, scopes in enumerate(attempts):
+            twitch = await Twitch(self.cfg.client_id, self.cfg.client_secret)
+            try:
+                await UserAuthenticationStorageHelper(twitch, scopes, storage_path=PurePath(token_path),
+                                                      auth_generator_func=_no_browser).bind()
+                me = await first(twitch.get_users())
+                if me is None or me.id != self.broadcaster_id:
+                    raise RuntimeError(f"{Path(token_path).name} es de {me.login if me else '?'}, no del canal "
+                                       f"{self.cfg.channel}: bórralo y ejecuta 'papoibot auth-canal'")
+            except BaseException:
+                await twitch.close()
+                if i == len(attempts) - 1:
+                    raise
+                continue
+            self.channel_twitch = twitch
+            self.vip_ready = scopes is not CHANNEL_SCOPES
+            return
+
+    # ---------- VIP (token del canal) ----------
+
+    async def add_vip(self, user_id: str) -> bool:
+        """False si ya era VIP o es mod. ValueError si no quedan huecos de VIP (409) o faltan requisitos (425)."""
+        return await self.channel_twitch.add_channel_vip(self.broadcaster_id, user_id)
+
+    async def remove_vip(self, user_id: str) -> bool:
+        return await self.channel_twitch.remove_channel_vip(self.broadcaster_id, user_id)
+
+    async def vip_ids(self) -> set[str]:
+        return {v.user_id async for v in self.channel_twitch.get_vips(self.broadcaster_id, first=100)}
 
     async def set_category(self, game_id: str) -> None:
         if not await self.channel_twitch.modify_channel_information(self.broadcaster_id, game_id=game_id):

@@ -6,6 +6,8 @@ import os
 import tomllib
 from pathlib import Path
 
+from typing import Literal
+
 from pydantic import BaseModel
 
 
@@ -119,6 +121,24 @@ class RepliesConfig(BaseModel):
     max_tokens: int = 80  # tope de cada respuesta (~1 s de modelo; la moderación espera mientras tanto)
 
 
+class VipConfig(BaseModel):
+    """VIP automático para quien viene seguido a los directos. Para darlo y quitarlo de verdad hace falta
+    `papoibot auth-canal` con [vip] activado; el modo sombra no lo necesita."""
+
+    enabled: bool = False
+    modo: Literal["sombra", "auto"] = "sombra"  # sombra: solo avisa a quién daría VIP, sin tocar Twitch
+    mensajes: int = 3  # mensajes en un directo para que cuente como asistencia
+    dar_con: int = 5  # recibe VIP quien vino a dar_con de los últimos dar_de directos
+    dar_de: int = 6
+    quitar_con: int = 1  # pierde el VIP que dio el bot quien vino a quitar_con o menos de los últimos quitar_de
+    quitar_de: int = 8
+    duracion_min: float = 45  # minutos; un directo más corto no cuenta ni a favor ni en contra
+    pausa_max: float = 30  # minutos; si el directo vuelve antes, sigue siendo el mismo
+    sin_strikes_dias: float = 30  # quien tenga strikes de estos últimos días no recibe VIP
+    anuncio: str = "💎 ¡@{user} ahora es VIP por acompañarnos en {n} de los últimos {de} directos!"  # "" = sin anuncio
+    excluir: list[str] = []  # logins que nunca reciben VIP automático (otros bots, por ejemplo)
+
+
 class Config(BaseModel):
     twitch: TwitchConfig
     llm: LLMConfig = LLMConfig()
@@ -129,6 +149,7 @@ class Config(BaseModel):
     comandos: CommandsConfig = CommandsConfig()
     spotify: SpotifyConfig = SpotifyConfig()
     respuestas: RepliesConfig = RepliesConfig()
+    vip: VipConfig = VipConfig()
 
 
 SECRET_VAR = "TWITCH_CLIENT_SECRET"

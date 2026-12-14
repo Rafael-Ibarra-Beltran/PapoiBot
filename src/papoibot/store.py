@@ -1,4 +1,4 @@
-"""SQLite local: mensajes marcados, strikes, incidentes y lista de confianza."""
+"""SQLite local: mensajes marcados, strikes, incidentes, lista de confianza y asistencia para el VIP automático."""
 
 from __future__ import annotations
 
@@ -83,7 +83,38 @@ MIGRATIONS = [
         ts REAL NOT NULL
     );
     """,
+    # 7: VIP automático. Solo quién vino a cada directo (sin mensajes) y a quién dio VIP el bot.
+    """
+    CREATE TABLE vip_sessions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,  -- sin reutilizar ids de directos borrados
+        stream_id TEXT NOT NULL,    -- último id de directo de Twitch visto en la sesión
+        started REAL NOT NULL,
+        last_seen REAL NOT NULL,
+        closed INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE vip_attendance (
+        session_id INTEGER NOT NULL,
+        user_id TEXT NOT NULL,
+        login TEXT NOT NULL,
+        PRIMARY KEY (session_id, user_id)
+    );
+    CREATE INDEX vip_attendance_user ON vip_attendance(user_id);
+    CREATE TABLE vip_users (
+        user_id TEXT PRIMARY KEY,
+        login TEXT NOT NULL,
+        status TEXT NOT NULL,       -- auto: VIP que dio el bot | excluido: nunca recibe VIP automático
+        ts REAL NOT NULL
+    );
+    """,
 ]
+
+
+@dataclass
+class VipSession:
+    id: int
+    stream_id: str
+    started: float
+    last_seen: float
 
 
 @dataclass
@@ -216,6 +247,12 @@ class Store:
             self.db.commit()
         return len(rows), (rows[0][1] if rows else None)
 
+    def strikes_since(self, user_id: str, since: float) -> int:
+        """Strikes no retirados desde since, reales o en sombra."""
+        (n,) = self.db.execute("SELECT COUNT(*) FROM strikes WHERE user_id=? AND revoked=0 AND ts>=?",
+                               (user_id, since)).fetchone()
+        return n
+
     def strike_counts(self, login: str, hours: float, now: float | None = None) -> dict[str, int]:
         since = (now or time.time()) - hours * 3600
         rows = self.db.execute(
@@ -308,4 +345,100 @@ class Store:
     def mark_follow_thanked(self, user_id: str, login: str, now: float | None = None) -> None:
         self.db.execute("INSERT OR IGNORE INTO follows_thanked (user_id, login, ts) VALUES (?,?,?)",
                         (user_id, login, now or time.time()))
+        self.db.commit()
+
+    # ---------- VIP automático ----------
+
+    def vip_open_sessions(self) -> list[VipSession]:
+        rows = self.db.execute("SELECT id, stream_id, started, last_seen FROM vip_sessions WHERE closed=0 ORDER BY started")
+        return [VipSession(*r) for r in rows]
+
+    def vip_new_session(self, stream_id: str, started: float, now: float) -> VipSession:
+        cur = self.db.execute("INSERT INTO vip_sessions (stream_id, started, last_seen) VALUES (?,?,?)",
+                              (stream_id, started, now))
+        self.db.commit()
+        return VipSession(cur.lastrowid, stream_id, started, now)
+
+    def vip_touch(self, session_id: int, stream_id: str, now: float) -> None:
+        self.db.execute("UPDATE vip_sessions SET stream_id=?, last_seen=? WHERE id=?", (stream_id, now, session_id))
+        self.db.commit()
+
+    def vip_close(self, session_id: int) -> None:
+        self.db.execute("UPDATE vip_sessions SET closed=1 WHERE id=?", (session_id,))
+        self.db.commit()
+
+    def vip_drop_session(self, session_id: int) -> None:
+        """Directo demasiado corto: no cuenta ni a favor ni en contra."""
+        self.db.execute("DELETE FROM vip_attendance WHERE session_id=?", (session_id,))
+        self.db.execute("DELETE FROM vip_sessions WHERE id=?", (session_id,))
+        self.db.commit()
+
+    def vip_keep_sessions(self, keep: int) -> None:
+        """Deja solo los keep directos más recientes (y su asistencia)."""
+        old = [r[0] for r in self.db.execute("SELECT id FROM vip_sessions ORDER BY started DESC LIMIT -1 OFFSET ?",
+                                             (keep,))]
+        if old:
+            self.db.executemany("DELETE FROM vip_attendance WHERE session_id=?", [(i,) for i in old])
+            self.db.executemany("DELETE FROM vip_sessions WHERE id=?", [(i,) for i in old])
+            self.db.commit()
+
+    def vip_mark(self, session_id: int, user_id: str, login: str) -> None:
+        self.db.execute("INSERT INTO vip_attendance (session_id, user_id, login) VALUES (?,?,?)"
+                        " ON CONFLICT DO UPDATE SET login=excluded.login", (session_id, user_id, login))
+        self.db.commit()
+
+    def vip_attended(self, session_id: int, user_id: str) -> bool:
+        return self.db.execute("SELECT 1 FROM vip_attendance WHERE session_id=? AND user_id=?",
+                               (session_id, user_id)).fetchone() is not None
+
+    def vip_session_users(self, session_id: int) -> dict[str, str]:
+        return dict(self.db.execute("SELECT user_id, login FROM vip_attendance WHERE session_id=?", (session_id,)).fetchall())
+
+    def vip_attendance(self, user_id: str, last: int) -> tuple[int, int]:
+        """(directos a los que vino, directos contados) entre los last más recientes."""
+        ids = [r[0] for r in self.db.execute("SELECT id FROM vip_sessions ORDER BY started DESC LIMIT ?", (last,))]
+        if not ids:
+            return 0, 0
+        (n,) = self.db.execute(
+            f"SELECT COUNT(*) FROM vip_attendance WHERE user_id=? AND session_id IN ({','.join('?' * len(ids))})",
+            (user_id, *ids)).fetchone()
+        return n, len(ids)
+
+    def vip_regulars(self, minimum: int, last: int) -> list[tuple[str, str]]:
+        """(user_id, login) de quien vino a minimum o más de los last directos más recientes."""
+        rows = self.db.execute(
+            "SELECT user_id, MAX(login) FROM vip_attendance WHERE session_id IN"
+            " (SELECT id FROM vip_sessions ORDER BY started DESC LIMIT ?)"
+            " GROUP BY user_id HAVING COUNT(*) >= ? ORDER BY COUNT(*) DESC, MAX(login)", (last, minimum))
+        return [(r[0], r[1]) for r in rows]
+
+    def vip_session_count(self) -> int:
+        return self.db.execute("SELECT COUNT(*) FROM vip_sessions").fetchone()[0]
+
+    def vip_find(self, login: str) -> str | None:
+        """user_id de un login que el bot conoce (asistencia o lista de VIP), sin preguntar a Twitch."""
+        row = self.db.execute(
+            "SELECT user_id FROM vip_users WHERE lower(login)=lower(?)"
+            " UNION ALL SELECT user_id FROM vip_attendance WHERE lower(login)=lower(?) LIMIT 1", (login, login)).fetchone()
+        return row[0] if row else None
+
+    def vip_users(self, status: str) -> dict[str, str]:
+        """user_id → login de la lista de VIP con ese estado (auto | excluido)."""
+        return dict(self.db.execute("SELECT user_id, login FROM vip_users WHERE status=?", (status,)).fetchall())
+
+    def vip_status(self, user_id: str) -> str | None:
+        row = self.db.execute("SELECT status FROM vip_users WHERE user_id=?", (user_id,)).fetchone()
+        return row[0] if row else None
+
+    def vip_set(self, user_id: str, login: str, status: str, now: float | None = None) -> None:
+        self.db.execute("INSERT OR REPLACE INTO vip_users (user_id, login, status, ts) VALUES (?,?,?,?)",
+                        (user_id, login, status, now or time.time()))
+        self.db.commit()
+
+    def vip_unset(self, user_id: str) -> None:
+        self.db.execute("DELETE FROM vip_users WHERE user_id=?", (user_id,))
+        self.db.commit()
+
+    def vip_forget_attendance(self, user_id: str) -> None:
+        self.db.execute("DELETE FROM vip_attendance WHERE user_id=?", (user_id,))
         self.db.commit()

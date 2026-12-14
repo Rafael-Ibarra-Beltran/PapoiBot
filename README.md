@@ -58,7 +58,7 @@ Además de moderar, PapoiBot cubre las tareas habituales de un bot de canal:
 - **Strikes escalonados**: el primer strike solo borra, el segundo da 1 min de timeout, el tercero 10 min y a partir del cuarto 1 h. Caducan a las 24 h, y una ráfaga de mensajes en 30 s cuenta como un solo strike.
 - **Detección de oleadas**: en raids y copypastas reutiliza el veredicto sin volver a llamar al modelo.
 - **Integración con AutoMod**: rechaza o aprueba los mensajes que AutoMod retiene cuando la decisión está clara.
-- **Lista de confianza**: a los mods, al broadcaster, a los VIPs y a los usuarios de confianza nunca se les borra nada; solo se avisa.
+- **Lista de confianza**: a los mods, al broadcaster, a los VIPs y a los usuarios de confianza nunca se les borra nada; solo se avisa. Los VIP que dio el [VIP automático](#vip-automático-vip) se moderan como cualquiera.
 - **Modo sombra**: registra lo que haría sin borrar nada, para probarlo antes de activarlo.
 - **Fallo abierto**: si el modelo se cae o se atrasa, el chat sigue funcionando y los mods reciben un aviso.
 
@@ -74,10 +74,11 @@ Además de moderar, PapoiBot cubre las tareas habituales de un bot de canal:
 - **Comandos de texto propios**, definidos en `comandos.yaml` o creados desde el chat con `!papoi cmd`, con variables como `{user}` o `{game}`.
 - **Peticiones de canciones**: `!sr` añade a la cola de tu Spotify una búsqueda o un link de Spotify o YouTube, con espera y límite por persona. Los mods controlan la música con `!skip`, `!pause`, `!play` y `!volumen`.
 - **Respuestas con el modelo local**: si alguien etiqueta al bot o responde a un mensaje suyo, contesta con el tono que elijas y el chat reciente como contexto. Solo a mensajes que pasan la moderación, y su propia respuesta también pasa por el clasificador.
+- **VIP automático**: da VIP a quien viene seguido a los directos (por defecto, 5 de los últimos 6) y se lo quita si deja de venir. Nunca toca los VIP que pones a mano, y tiene un modo de prueba que solo avisa de lo que haría.
 
 ### Operación
 
-- **Comandos para mods** (`!papoi`): estado, estadísticas, deshacer, perdonar, lista de confianza, recarga en caliente, categoría y título.
+- **Comandos para mods** (`!papoi`): estado, estadísticas, deshacer, perdonar, lista de confianza, recarga en caliente, categoría, título y VIP automático.
 - **Métricas de latencia**: tiempos p50 y p95 por etapa, desde que Twitch entrega el mensaje hasta que se borra.
 - **Avisos** en la terminal y, de forma opcional, en un canal de Discord por webhook.
 - **Mejora continua**: registra el chat, permite etiquetar casos reales anonimizados y evalúa cada cambio contra un banco de pruebas.
@@ -231,7 +232,7 @@ El modelo atiende una sola petición a la vez: mientras escribe el título (alre
 
 ### Autorización en Twitch
 
-La primera vez que arranques, se abrirá el navegador para autorizar. **Inicia sesión con la cuenta del bot, no con la del canal.** El token se guarda en `.tokens.json`. Para la categoría automática y el título hace falta además autorizar una vez la cuenta del canal con `uv run papoibot auth-canal` (ver [Categoría automática](#categoría-automática-categoria)).
+La primera vez que arranques, se abrirá el navegador para autorizar. **Inicia sesión con la cuenta del bot, no con la del canal.** El token se guarda en `.tokens.json`. Para la categoría automática, el título y el VIP automático hace falta además autorizar una vez la cuenta del canal con `uv run papoibot auth-canal` (ver [Categoría automática](#categoría-automática-categoria)).
 
 | Cuenta | Permisos | Para qué |
 |---|---|---|
@@ -240,6 +241,7 @@ La primera vez que arranques, se abrirá el navegador para autorizar. **Inicia s
 | | `moderator:manage:automod` | Revisar los mensajes que retiene AutoMod |
 | | `moderator:read:followers`, `moderator:manage:shoutouts` | Agradecer follows, `!followage`, shoutouts y `!so` |
 | Canal (`.tokens-canal.json`) | `channel:manage:broadcast` | Cambiar la categoría y el título |
+| | `channel:read:vips`, `channel:manage:vips` | Dar y quitar VIP (solo si `[vip]` está activado al ejecutar `auth-canal`) |
 | Spotify (`.tokens-spotify.json`) | `user-read-playback-state`, `user-modify-playback-state` | Ver la cola y lo que suena, añadir canciones y controlar la reproducción |
 
 Cuando el bot necesita un permiso nuevo, vuelve a abrir el navegador una vez. Si tu navegador tiene abierta la sesión del canal, autoriza desde una **ventana privada** o desde un perfil con la sesión del bot. Si autorizas por error con la cuenta del canal, el bot se detiene y te pide borrar `.tokens.json`.
@@ -346,6 +348,18 @@ Los de categoría necesitan la [categoría automática](#categoría-automática-
 | `!papoi titulo generar [idea]` | El modelo local propone un título para el juego actual con el estilo de tus títulos anteriores. La idea es opcional: `!papoi titulo generar speedrun con amigos`. Otro `generar` da una propuesta nueva |
 | `!papoi titulo ok` | Aplica la propuesta pendiente. Vale para ti o para cualquier mod, durante 5 min |
 
+#### VIP automático
+
+Necesitan `[vip]` activado (ver [VIP automático](#vip-automático-vip)).
+
+| Comando | Qué hace |
+|---|---|
+| `!papoi vip` | Modo (prueba o de verdad), cuántos VIP dio el bot, directos registrados y quién cumple ahora la regla sin tener VIP |
+| `!papoi vip <usuario>` | A cuántos de los últimos directos vino y si tiene VIP del bot o está excluido |
+| `!papoi vip excluir <usuario>` | Nunca recibe VIP automático y deja de registrarse su asistencia. Si tenía VIP del bot, se le quita |
+| `!papoi vip incluir <usuario>` | Deshace la exclusión |
+| `!papoi vip olvidar <usuario>` | Borra sus datos de asistencia (por ejemplo, si lo pide). Si tenía VIP del bot, se le quita |
+
 ### Comandos de terminal
 
 | Comando | Qué hace |
@@ -353,7 +367,7 @@ Los de categoría necesitan la [categoría automática](#categoría-automática-
 | `scripts/run.sh` | Arranca `llama-server` si no está en marcha y después el bot. Ctrl+C detiene los dos. Los argumentos pasan a `papoibot` |
 | `scripts/serve.sh [modelo.gguf]` | Arranca solo `llama-server` en la GPU. Variables: `PAPOI_MODEL`, `PAPOI_LLAMA_PORT` (8091), `PAPOI_PARALLEL` (igual a `workers`) y `PAPOI_LLAMA_EXTRA` |
 | `uv run papoibot [--config ruta]` | Arranca solo el bot, con `llama-server` ya en marcha. Por defecto lee `config.toml` |
-| `uv run papoibot auth-canal` | Autoriza una vez la cuenta del canal para cambiar la categoría y el título. Guarda el token en `.tokens-canal.json` |
+| `uv run papoibot auth-canal` | Autoriza una vez la cuenta del canal para cambiar la categoría y el título y, con `[vip]` activado, dar y quitar VIP. Guarda el token en `.tokens-canal.json` |
 | `uv run papoibot auth-spotify` | Conecta tu cuenta de Spotify para `!sr` y los controles de música. Guarda el token en `.tokens-spotify.json` |
 | `uv run python scripts/etiquetar.py [logs...]` | Etiqueta casos reales del registro del chat (ver [Registro del chat y etiquetado](#registro-del-chat-y-etiquetado)) |
 | `uv run python eval/run_eval.py ...` | Evaluación de calidad y rendimiento (ver [Banco de pruebas](#banco-de-pruebas)) |
@@ -523,6 +537,30 @@ Con `enabled = true`, el bot contesta cuando alguien escribe `@cuenta_del_bot` o
 - **Sin frenar la moderación**: el modelo atiende una petición a la vez y una respuesta lo ocupa unos 0,3-0,9 s (medido con la GPU libre; con un juego abierto puede tardar más). Si hay mensajes esperando revisión, la respuesta espera como mucho 2 s y, si no, no se da. Un fallo al responder se descarta en silencio: no cuenta como caída del modelo.
 - **Sin memoria**: usa solo el chat reciente que el bot ya tiene en memoria para moderar, más sus propios mensajes recientes para seguir el hilo. No guarda nada nuevo de nadie.
 
+### VIP automático (`[vip]`)
+
+Con `enabled = true`, el bot lleva la cuenta de quién viene a cada directo y gestiona el VIP solo. Un directo cuenta para alguien si escribe 3 mensajes en él (los de solo emotes también valen). Se cuenta por directos, no por días: si un mes no haces stream, nadie pierde la racha.
+
+| Opción | Por defecto | Descripción |
+|---|---|---|
+| `modo` | `"sombra"` | `sombra`: solo avisa en la terminal y en Discord de a quién daría VIP (y de a quién se lo quitaría, si ya hay VIP dados por el bot). `auto`: lo hace de verdad |
+| `mensajes` | `3` | Mensajes en un directo para que cuente como asistencia |
+| `dar_con` / `dar_de` | `5` / `6` | Recibe VIP quien vino a 5 de los últimos 6 directos. Faltar a uno no reinicia la cuenta |
+| `quitar_con` / `quitar_de` | `1` / `8` | Pierde el VIP que le dio el bot quien vino a 1 o menos de los últimos 8. Con un margen distinto al de dar, nadie entra y sale cada semana |
+| `duracion_min` | `45` | Minutos. Un directo más corto no cuenta ni a favor ni en contra |
+| `pausa_max` | `30` | Minutos. Si el directo se corta (se cae OBS o internet) y vuelve antes, sigue siendo el mismo |
+| `sin_strikes_dias` | `30` | Quien tenga strikes de estos días (reales o en sombra) no recibe VIP |
+| `anuncio` | `"💎 ¡@{user} ahora es VIP…"` | Mensaje en el chat al dar VIP, con `{user}`, `{n}` y `{de}`. `""` = sin anuncio. Al quitarlo no se anuncia nada |
+| `excluir` | `[]` | Logins que nunca reciben VIP automático, por ejemplo otros bots del canal |
+
+- **Cuándo da y quita**: el VIP se da durante el directo, en cuanto alguien cumple la regla y el directo pasa de `duracion_min`, con un anuncio en el chat. Se quita al cerrar el directo, sin anunciarlo. Si apagas el bot nada más terminar, la revisión se hace al empezar el siguiente.
+- **Solo toca lo suyo**: el bot recuerda a quién dio VIP y solo quita esos. Los que pones tú a mano no los toca nunca. Si quitas a mano un VIP que dio el bot, lo detecta al cerrar el directo y no se lo vuelve a dar (`!papoi vip incluir` lo deshace).
+- **Moderación**: los VIP que dio el bot se moderan como cualquiera, y un strike real les quita el VIP. Nadie con strikes recientes recibe VIP. Los mods y el broadcaster no cuentan.
+- **Límites de Twitch**: si Twitch dice que no quedan huecos de VIP en el canal, el bot avisa y no lo vuelve a intentar hasta el siguiente directo.
+- **Permisos**: el modo `sombra` no necesita nada más. Para el modo `auto`, activa `[vip]` y ejecuta una vez `uv run papoibot auth-canal` con la cuenta del canal. Si el token no tiene los permisos de VIP, la categoría y el título siguen funcionando, y el VIP se queda en prueba con un aviso al arrancar.
+- **Para empezar**: el historial empieza vacío, así que el primer aviso de «daría VIP» llega como pronto en el 5.º directo registrado. Mientras tanto, `!papoi vip <usuario>` enseña cómo va cada uno. Cuando los avisos te convenzan, para el bot, ejecuta `uv run papoibot auth-canal`, pon `modo = "auto"` y arráncalo otra vez (con el bot en marcha, su token viejo podría sobrescribir el nuevo al renovarse).
+- **`anuncio` y `nombres_prohibidos`**: si el nombre contiene algo de `nombres_prohibidos` de `[eventos]`, el VIP se da igual, pero sin anuncio.
+
 ### Política de moderación (`policy.yaml`)
 
 Define qué se modera: umbrales, AutoMod, strikes y timeouts, etiquetas de lo que *no* es infracción (`critica`, `juego`, `broma`), ejemplos permitidos, "falsos amigos" del juego y las categorías:
@@ -610,10 +648,11 @@ Las optimizaciones que lo hacen posible:
 
 - **Todo en local**: el modelo corre en tu GPU y los mensajes del chat no salen de tu PC hacia ningún servicio de IA. Solo el texto de `!sr` sale hacia Spotify (y hacia YouTube si es un link de YouTube), si las peticiones de canciones están activadas.
 - **Secretos fuera del código**: el secreto de la app de Twitch y la contraseña de OBS van en `.env`. Los tokens OAuth (`.tokens.json`, `.tokens-canal.json` y `.tokens-spotify.json`), `config.toml`, `comandos.yaml`, la base de datos y los registros del chat están en `.gitignore`.
-- **Permisos mínimos**: la cuenta del canal solo concede `channel:manage:broadcast`; la moderación usa siempre la cuenta del bot.
+- **Permisos mínimos**: la cuenta del canal solo concede `channel:manage:broadcast`, más los permisos de VIP si activas el VIP automático; la moderación usa siempre la cuenta del bot.
 - **Datos anonimizados**: los casos que pasan al banco de pruebas se guardan con los usuarios renombrados (`viewer1`, `viewer2`…, `streamer`).
 - **Retención limitada**: el registro del chat se borra pasados `retention_days` días.
 - **Respuestas sin memoria**: las [respuestas](#respuestas-respuestas) usan solo el chat reciente en memoria; no se guarda ningún perfil de nadie.
+- **Asistencia para el VIP automático**: si está activado, la base de datos guarda solo el id y el nombre de quien vino a cada uno de los últimos directos (8 por defecto), sin textos ni número de mensajes, y a quién dio VIP el bot. Lo más antiguo se borra solo. A quien lo pida, un mod le borra los datos con `!papoi vip olvidar <usuario>` o deja de registrarle con `!papoi vip excluir <usuario>`.
 
 ## Estructura del proyecto
 
@@ -630,7 +669,7 @@ papoibot/
 │   ├── normalize.py       # normalización anti-evasión
 │   ├── emotes.py          # emotes de 7TV, BTTV, FFZ y de otros canales
 │   ├── waves.py           # detección de oleadas (raids, copypasta)
-│   ├── store.py           # SQLite: strikes, incidentes, confianza, categorías, títulos, comandos y follows
+│   ├── store.py           # SQLite: strikes, incidentes, confianza, categorías, títulos, comandos, follows y asistencia
 │   ├── chatlog.py         # registro diario del chat en JSONL
 │   ├── anon.py            # anonimiza los ejemplos que van al banco de pruebas
 │   ├── alerts.py          # avisos en la terminal y en Discord
@@ -644,6 +683,7 @@ papoibot/
 │   ├── songs.py           # !sr y controles de música: links de Spotify y YouTube, esperas y límites
 │   ├── titles.py          # títulos generados por el modelo: prompt con tu estilo y limpieza
 │   ├── replies.py         # respuestas a menciones: detección, prompt y limpieza
+│   ├── vip.py             # VIP automático: directos, asistencia y cuándo dar o quitar VIP
 │   ├── metrics.py         # tiempos por etapa (p50 / p95)
 │   └── config.py          # lectura de config.toml y .env
 ├── scripts/

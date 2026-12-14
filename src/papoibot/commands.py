@@ -6,7 +6,7 @@ PREFIX = "!papoi"
 HELP = (
     "comandos: !papoi status | stats | shadow on|off | undo <usuario> | perdonar <usuario> | "
     "strikes <usuario> | confiar <usuario> | desconfiar <usuario> | categoria [nombre|auto] | titulo [texto|generar [idea]|ok] | "
-    "cmd add|edit|del|list !nombre [texto] | reload"
+    "cmd add|edit|del|list !nombre [texto] | vip [usuario|excluir|incluir|olvidar usuario] | reload"
 )
 
 

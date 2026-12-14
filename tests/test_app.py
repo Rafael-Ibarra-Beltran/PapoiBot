@@ -10,7 +10,7 @@ from conftest import FakeLLM, FakeSpotify, track
 
 from papoibot.app import App
 from papoibot.classifier import ChatLine
-from papoibot.config import BotConfig, Config, RepliesConfig, SpotifyConfig, TwitchConfig
+from papoibot.config import BotConfig, Config, RepliesConfig, SpotifyConfig, TwitchConfig, VipConfig
 from papoibot.context import ChatMsg
 from papoibot.decide import Kind
 from papoibot.emotes import Emotes
@@ -37,9 +37,27 @@ class FakeTwitch:
         self.follows: dict[str, datetime] = {}  # user_id → desde cuándo sigue al canal
         self.started: datetime | None = None  # inicio del directo
         self.shoutouts: list[str] = []
+        self.vips: set[str] = set()
+        self.vips_removed: list[str] = []
+
+    async def add_vip(self, uid):
+        added = uid not in self.vips
+        self.vips.add(uid)
+        return added
+
+    async def remove_vip(self, uid):
+        self.vips_removed.append(uid)
+        self.vips.discard(uid)
+        return True
+
+    async def vip_ids(self):
+        return set(self.vips)
 
     async def is_live(self):
         return self.started is not None
+
+    async def stream(self):
+        return ("s1", self.started.timestamp()) if self.started else None
 
     async def follow_since(self, user_id):
         return self.follows.get(user_id)
@@ -97,13 +115,14 @@ class Clock:
 
 @pytest.fixture
 def make_app(tmp_path):
-    async def _make(shadow=False, chat=True, emotes=None, spotify=None, respuestas=None):
+    async def _make(shadow=False, chat=True, emotes=None, spotify=None, respuestas=None, vip=None):
         cfg = Config(
             twitch=TwitchConfig(client_id="x", client_secret="y", channel="canal"),
             bot=BotConfig(shadow=shadow, policy=str(ROOT / "policy.yaml"), db="t.db",
                           false_positives_file="fp.jsonl", chat=chat),
             spotify=SpotifyConfig(enabled=spotify is not None),
             respuestas=respuestas or RepliesConfig(),
+            vip=vip or VipConfig(),
         )
         app = App(cfg, tmp_path, twitch=FakeTwitch(), llm=FakeLLM(), alerts=FakeAlerts(),
                   emotes=emotes, spotify=spotify, clock=Clock())
@@ -1262,3 +1281,63 @@ async def test_song_link_alone_skips_moderation(make_app):
     reply = await public(app, f"!sr https://open.spotify.com/track/{tid} idiota", user="u3", login="otro")
     assert reply == ["@otro, borré tu mensaje (insulto). Strike 1."]
     assert len(app.llm.prompts) == 1 and len(app.songs.spotify.calls) == 1
+
+
+# ---------- VIP automático ----------
+
+
+async def chat_three(app, user="u5", login="viewer5"):
+    for text in ("hola", "qué tal", "buen stream"):
+        await send(app, msg(text, user=user, login=login))
+
+
+async def test_vip_attendance_counts_only_while_live(make_app):
+    app = await make_app(vip=VipConfig(enabled=True))
+    await chat_three(app)
+    assert app.store.vip_session_count() == 0
+    await app.vip.tick(("s1", app.clock()))
+    await chat_three(app)
+    assert app.store.vip_session_users(app.vip.session.id) == {"u5": "viewer5"}
+
+
+async def test_bot_vip_is_moderated_but_manual_vip_is_not(make_app):
+    app = await make_app(vip=VipConfig(enabled=True))
+    app.vip._set("v", "vipdelbot", "auto")
+    d = await send(app, msg("idiota", user="v", login="vipdelbot", badges={"vip"}))
+    assert d.kind is Kind.DELETE
+    d = await send(app, msg("idiota", user="w", login="vipamano", badges={"vip"}))
+    assert d.kind is Kind.ALERT and "confianza" in d.reason
+
+
+async def test_real_strike_removes_bot_vip(make_app):
+    app = await make_app(vip=VipConfig(enabled=True, modo="auto"))
+    app.vip.ready = True
+    app.vip._set("v", "vipdelbot", "auto")
+    app.twitch.vips.add("v")
+    await send(app, msg("idiota", user="v", login="vipdelbot", badges={"vip"}))
+    await settle(app)
+    assert app.twitch.vips_removed == ["v"] and not app.vip.is_auto("v")
+
+
+async def test_vip_commands(make_app):
+    app = await make_app(vip=VipConfig(enabled=True))
+    assert "VIP automático en prueba" in await say_cmd(app, "!papoi vip")
+    assert await say_cmd(app, "!papoi vip nadie") == "PapoiBot: no tengo datos de @nadie"
+    await app.vip.tick(("s1", app.clock()))
+    await chat_three(app)
+    assert await say_cmd(app, "!papoi vip @viewer5") == \
+        "PapoiBot: @viewer5 vino a 1 de los últimos 1 directos (VIP con 5 de 6)"
+    assert await say_cmd(app, "!papoi vip olvidar viewer5") == "PapoiBot: borré los datos de asistencia de @viewer5"
+    assert await say_cmd(app, "!papoi vip viewer5") == "PapoiBot: no tengo datos de @viewer5"
+    assert "excluido" in await say_cmd(app, "!papoi vip excluir @amigo")  # no tenía datos: se busca en Twitch
+    assert app.vip.excluded == {"u9": "amigo"}
+    assert "vuelve a poder" in await say_cmd(app, "!papoi vip incluir amigo")
+    assert await say_cmd(app, "!papoi vip excluir") == "PapoiBot: uso: !papoi vip excluir <usuario>"
+
+
+async def test_vip_disabled_by_default(make_app):
+    app = await make_app()
+    await app.vip.tick(("s1", app.clock()))
+    await chat_three(app)
+    assert app.store.vip_session_count() == 0
+    assert "desactivado" in await say_cmd(app, "!papoi vip")

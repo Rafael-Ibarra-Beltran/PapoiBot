@@ -108,3 +108,21 @@ ejemplos = []                 # mensajes de muestra con el estilo que quieres, p
 cooldown_s = 5                # espera entre dos respuestas cualesquiera (los mods no esperan)
 cooldown_usuario_s = 30       # espera de cada persona entre respuestas (los mods no esperan)
 max_tokens = 80               # tope de cada respuesta (~1 s de modelo; la moderación espera mientras tanto)
+
+[vip]
+# VIP automático: quien viene seguido a los directos recibe VIP y quien deja de venir pierde el que le dio
+# el bot. Los VIP que pones tú a mano nunca los toca. Un directo cuenta para alguien si escribe "mensajes"
+# mensajes en él; se cuenta por directos, no por días. Solo guarda quién vino a cada uno de los últimos
+# directos (sin textos). Para el modo auto, una vez: uv run papoibot auth-canal (con enabled = true).
+enabled = false
+modo = "sombra"               # sombra: solo avisa a quién daría o quitaría VIP | auto: lo hace de verdad
+mensajes = 3                  # mensajes en un directo para que cuente como asistencia
+dar_con = 5                   # recibe VIP quien vino a 5...
+dar_de = 6                    # ...de los últimos 6 directos
+quitar_con = 1                # pierde el VIP del bot quien vino a 1 o menos...
+quitar_de = 8                 # ...de los últimos 8 directos
+duracion_min = 45             # minutos; un directo más corto no cuenta ni a favor ni en contra
+pausa_max = 30                # minutos; si el directo vuelve antes (se cayó OBS), sigue siendo el mismo
+sin_strikes_dias = 30         # quien tenga strikes de estos días no recibe VIP
+anuncio = "💎 ¡@{user} ahora es VIP por acompañarnos en {n} de los últimos {de} directos!"   # "" = sin anuncio
+excluir = []                  # logins que nunca reciben VIP automático, p. ej. otros bots del canal
